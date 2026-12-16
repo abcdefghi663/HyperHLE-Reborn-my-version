@@ -49,15 +49,15 @@ jobs:
       uses: actions/cache@main
       with:
         path: vendor/cmake
-        key: cmake_3_31_6_linux
+        key: cmake_3_29_6_linux
 
     - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
       name: Download Cmake
-      run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz"
+      run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.29.6/cmake-3.29.6-linux-x86_64.tar.gz"
 
     - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
       name: Extract Cmake
-      run: tar xzvf "cmake-3.31.6-linux-x86_64.tar.gz" -C vendor && mv vendor/cmake-3.31.6-linux-x86_64 vendor/cmake
+      run: tar xzvf "cmake-3.29.6-linux-x86_64.tar.gz" -C vendor && mv vendor/cmake-3.29.6-linux-x86_64 vendor/cmake
 
     - name: Install AArch64 Android Rust toolchain
       run: rustup target add aarch64-linux-android
