@@ -1,0 +1,75 @@
+name: Measure runtime
+on:
+  push:
+    branches: [ci/present-run16]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: "-C link-arg=-latomic -C force-frame-pointers=yes"
+  CFLAGS: -std=gnu17
+  ALSOFT_DRIVERS: "null"
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_STRIP: none
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - {label: base, revision: d1073d82a308c69a801c1a80096b72957c59f268}
+          - {label: es2, revision: 4e7ff787f0a60ce488dc877bea05f7b9e85657dd}
+          - {label: hud, revision: 09c83bb205b4df98c61201e749bfc1c88141810f}
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          submodules: recursive
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config libasound2-dev libpulse-dev libsndio-dev libdbus-1-dev libudev-dev libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxxf86vm-dev libxkbcommon-dev libwayland-dev wayland-protocols libgl1-mesa-dev libegl1-mesa-dev
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: boost
+        with:
+          path: vendor/boost
+          key: boost_1_81_0_linux
+      - if: steps.boost.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz | tar xz -C vendor
+          mv vendor/boost_1_81_0 vendor/boost
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.29.0"
+      - run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          p=Path('src/frameworks/opengles/eagl.rs')
+          s=p.read_text()
+          start=s.index('unsafe fn present_renderbuffer_es2(')
+          end=s.index('\n}',start)
+          part=s[start:end].replace('    // Save state','    let mut calls = 0u32;\n    // Save state',1)
+          part=re.sub(r'^( +)gles\.([A-Z])',r'\1calls += 1;\n\1gles.\2',part,flags=re.M)
+          part+='''
+              static COUNT: AtomicU32 = AtomicU32::new(0);
+              let n = COUNT.fetch_add(1,Ordering::Relaxed);
+              if n % 60 == 0 { log!("ES2-MEASURE frame={} calls={}",n,calls); }
+          '''
+          p.write_text(s[:start]+part+s[end:])
+          p=Path('src/gles/perf_overlay.rs')
+          s=p.read_text()
+          for mode in ['11','2']:
+           before='gles.TexSubImage2D(\n                gles'+mode+'::TEXTURE_2D'
+           if before in s:
+            height='display_height' if 'let (display_width, display_height) = panel_dimensions(selected_mode)' in s else 'PANEL_HEIGHT'
+            s=s.replace(before,'log!("OVERLAY-UPLOAD bytes={}",PANEL_WIDTH * '+height+' * 4);\n            '+before)
+          p.write_text(s)
+          PYCODE
+      - run: cargo build --release --locked
+      - run: cd dev-scripts && ./make-linux-bundle.sh ../target/release/HyperHLE && mv HyperHLE_linux_bundle ../emulator
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm-${{ matrix.label }}
+          path: emulator/
