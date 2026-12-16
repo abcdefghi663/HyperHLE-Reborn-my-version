@@ -115,6 +115,9 @@ jobs:
         HYPERHLE_KEY_ALIAS: ${{ secrets.HYPERHLE_KEY_ALIAS }}
         ANDROID_NDK_ROOT: '/usr/local/lib/android/sdk/ndk/25.2.9519653'
         CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
+        CMAKE_GENERATOR: 'Unix Makefiles'
+        CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        RUST_BACKTRACE: '1'
 
     - uses: actions/upload-artifact@main
       with:
