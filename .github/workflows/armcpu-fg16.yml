@@ -1,0 +1,70 @@
+name: Measure runtime
+on:
+  push:
+    branches: [ci/armcpu-fg16]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: "-C link-arg=-latomic -C force-frame-pointers=yes"
+  CFLAGS: -std=gnu17
+  ALSOFT_DRIVERS: "null"
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_STRIP: none
+jobs:
+  samples:
+    permissions: {contents: read, actions: read}
+    timeout-minutes: 18
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        game: [target-game]
+    env:
+      GAME: ${{ matrix.game }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {github-token: "${{ github.token }}", run-id: 49788821512, name: arm-atom, path: emulator}
+      - uses: actions/download-artifact@v4
+        with: {github-token: "${{ github.token }}", run-id: 49788821512, name: arm-base, path: baseline}
+      - if: matrix.game == 'target-game'
+        uses: actions/checkout@v4
+        with:
+          ref: 410261741cf24891b45dd46cc22461de98258440
+          path: sealed
+      - if: matrix.game == 'target-game'
+        env:
+          KEY: ${{ secrets.PERF_NEW16 }}
+        run: |
+          cat sealed/part* >sealed/input.enc
+          echo 'a341bb399f3de6987c792bd6099b9906424d730a0f56155e1aac4238c2bc2a2c  sealed/input.enc' | sha256sum -c -
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY -in sealed/input.enc -out game.ipa
+      - if: matrix.game != 'target-game'
+        run: |
+          url=$(jq -r --arg id "$GAME" '.[]|select(.id==$id)|.url' dev-scripts/compatibility/games.json)
+          curl --retry 3 -fsSL --max-time 180 "$url" -o game.ipa
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xauth xdotool x11-utils imagemagick libsndio7.0 mesa-utils linux-tools-common linux-tools-generic
+          chmod +x emulator/HyperHLE
+          xvfb-run -a glxinfo -B
+          chmod +x baseline/HyperHLE
+          sed -i 's/"--overlay=off", "--device-family=iphone-4s"/"--overlay=on", "--overlay-mode=minimal", "--fix-texture-min-filter", "--fullscreen"/' dev-scripts/game-performance.py
+          sed -i '/^    x0, y0, x1, y1 = client_rect(hwnd)/a\    if y1-y0==2244: y0, y1 = y0+312, y1-312' dev-scripts/ai-tap-sequence.py
+          sed -i 's/time.sleep(0.06)/time.sleep(0.16)/g' dev-scripts/ai-tap-sequence.py
+          steps=(--step 26:0.5,0.36 --step 4:0.5,0.76 --step 6:- --step 12:0.76,0.92 --step 5:- --step "6:0.5,0.73>0.5,0.23" --step 4:- --step "3:0.5,0.23>0.5,0.73" --step 4:- --step "4:0.80,0.5>0.20,0.5" --step "4:0.2,0.5>0.80,0.5" --step "6:0.5,0.73>0.5,0.23" --step 5:- --step 5:-)
+          export DEBUGINFOD_URLS=""
+          sudo sysctl kernel.perf_event_paranoid=-1
+          perf=$(find /usr/lib -name perf -type f -executable | head -1)
+          git clone --depth=1 https://github.com/brendangregg/FlameGraph /tmp/flame
+          for v in baseline emulator; do
+            TOUCHHLE_PROFILE_RUNTIME=1 TOUCHHLE_FRAME_TIMES=1 xvfb-run -a -s "-screen 0 1080x2244x24" "$perf" record -F 149 -e cpu-clock:u --call-graph fp -o /tmp/data-$v -- python3 dev-scripts/ai-tap-sequence.py "$PWD/game.ipa" --exe "$v/HyperHLE" --cwd "$v" --out results/$v "${steps[@]}" --final-wait 6 -- --fullscreen --overlay=on --overlay-mode=minimal --fix-texture-min-filter --no-error-popup
+            "$perf" script -i /tmp/data-$v | /tmp/flame/stackcollapse-perf.pl > results/$v/stacks.txt
+            /tmp/flame/flamegraph.pl results/$v/stacks.txt > results/$v/cpu.svg
+          done
+          python3 report.py |tee results/timing.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profiles
+          path: results/
