@@ -1501,8 +1501,7 @@ impl Window {
             return;
         }
         let now = Instant::now();
-        // poll roughly twice per frame to try to avoid missing frames sometimes
-        if now.duration_since(self.last_polled) < Duration::from_secs_f64(1.0 / 120.0) {
+        if now.duration_since(self.last_polled) < Duration::from_micros(500) {
             return;
         }
         self.last_polled = now;
@@ -2617,6 +2616,8 @@ impl Window {
     pub fn swap_window(&mut self) {
         self.window.gl_swap_window();
         self.perf_hints.frame_presented();
+        unsafe { sdl2_sys::SDL_PumpEvents(); }
+
 
         // FPS logging / UI: count frames and print once per second if enabled.
         if self.show_fps_counter.get() {
