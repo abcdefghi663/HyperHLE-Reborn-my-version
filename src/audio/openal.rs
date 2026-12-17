@@ -71,11 +71,18 @@ impl OpenALManager {
 }
 
 fn ensure_openal_backend_available() {
-    if std::env::var_os("ALSOFT_BUFFER_SIZE").is_none() {
-        unsafe {
-            std::env::set_var("ALSOFT_BUFFER_SIZE", "2048");
+    unsafe {
+        if std::env::var_os("ALSOFT_BUFFER_SIZE").is_none() {
+            std::env::set_var("ALSOFT_BUFFER_SIZE", "4096");
+        }
+        if std::env::var_os("ALSOFT_RESAMPLER").is_none() {
+            std::env::set_var("ALSOFT_RESAMPLER", "point");
+        }
+        if std::env::var_os("ALSOFT_HRTF").is_none() {
+            std::env::set_var("ALSOFT_HRTF", "false");
         }
     }
+
 
     // Respect any user-provided override.
     if std::env::var_os("ALSOFT_DRIVERS").is_some() {
