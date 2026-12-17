@@ -1500,11 +1500,7 @@ impl Window {
             log!("Warning: poll_for_events called off main stack, skipping");
             return;
         }
-        let now = Instant::now();
-        if now.duration_since(self.last_polled) < Duration::from_micros(500) {
-            return;
-        }
-        self.last_polled = now;
+        
 
         fn transform_input_coords(
             window: &Window,
