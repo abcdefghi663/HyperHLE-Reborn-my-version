@@ -2616,7 +2616,7 @@ impl Window {
     pub fn swap_window(&mut self) {
         self.window.gl_swap_window();
         self.perf_hints.frame_presented();
-        unsafe { sdl2_sys::SDL_PumpEvents(); }
+        
 
 
         // FPS logging / UI: count frames and print once per second if enabled.
