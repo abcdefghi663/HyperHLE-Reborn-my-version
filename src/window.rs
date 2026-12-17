@@ -2610,17 +2610,6 @@ impl Window {
     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
     /// presented.
     pub fn swap_window(&mut self) {
-        if let Some(gl_ins) = self.internal_gl_ins.as_mut() {
-            let mut gl_ctx = unsafe {
-                gl_ins.make_current_unchecked_for_window(
-                    &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.0).unwrap(),
-                    &mut |s| self.video_ctx.gl_get_proc_address(s) as *const _,
-                )
-            };
-            unsafe {
-                gl_ctx.Finish();
-            }
-}
         self.window.gl_swap_window();
         self.perf_hints.frame_presented();
         
