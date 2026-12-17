@@ -81,6 +81,12 @@ fn ensure_openal_backend_available() {
         if std::env::var_os("ALSOFT_HRTF").is_none() {
             std::env::set_var("ALSOFT_HRTF", "false");
         }
+        if std::env::var_os("ALSOFT_FREQUENCY").is_none() {
+          std::env::set_var("ALSOFT_FREQUENCY", "22050");
+        }
+        if std::env::var_os("ALSOFT_CHANNELS").is_none() {
+            std::env::set_var("ALSOFT_CHANNELS", "mono");
+        }
     }
 
 
