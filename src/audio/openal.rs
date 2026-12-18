@@ -87,6 +87,12 @@ fn ensure_openal_backend_available() {
         if std::env::var_os("ALSOFT_CHANNELS").is_none() {
             std::env::set_var("ALSOFT_CHANNELS", "mono");
         }
+        if std::env::var_os("ALSOFT_CHANNELS").is_none() {
+            std::env::set_var("ALSOFT_CHANNELS", "mono");
+        }
+        if std::env::var_os("ALSOFT_PERIODS").is_none() {
+            std::env::set_var("ALSOFT_PERIODS", "2");
+        }
     }
 
 
