@@ -453,7 +453,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
-pub(super) fn finish_touch(env: &mut crate::Environment, this: id) {
+pub fn finish_touch(env: &mut crate::Environment, this: id) {
     let (paging_enabled, was_dragging) = {
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         let was_dragging = host.is_dragging;
