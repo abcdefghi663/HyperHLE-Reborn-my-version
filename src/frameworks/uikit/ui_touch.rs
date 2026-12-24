@@ -1203,7 +1203,19 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         let deliver = touches_for_view_delivery(env, v_set);
         let count: NSUInteger = msg![env; deliver count];
         if count != 0 {
+            let scroll_view_class: crate::objc::Class = msg_class![env; UIScrollView class];
+
+            let is_scroll_view: bool = msg![env; view isKindOfClass:scroll_view_class];
+            let before_offset: Option<CGPoint> = if is_scroll_view {
+                Some(msg![env; view contentOffset])
+            } else {
+                None
+            };
             let _: () = msg![env; view touchesMoved:deliver withEvent:event];
+            if let Some(before) = before_offset {
+                super::ui_view::ui_scroll_view::handle_touch_move(env, view, deliver, before);
+            }
+
             touchhle_send_cocos_touch_aliases_to_chain(env, view, "moved", deliver, event);
         }
         release(env, deliver);
