@@ -418,35 +418,112 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())touchesEnded:(id)_touches withEvent:(id)_event {
+    let paging_enabled = env.objc.borrow::<UIScrollViewHostObject>(this).paging_enabled;
+    let offset: CGPoint = msg![env; this contentOffset];
+    let bounds: CGRect = msg![env; this bounds];
+    let content_size: CGSize = msg![env; this contentSize];
+
+    let mut target = offset;
+    if paging_enabled {
+        let max_x = (content_size.width - bounds.size.width).max(0.0);
+        let max_y = (content_size.height - bounds.size.height).max(0.0);
+
+        if bounds.size.width > 0.0 && max_x > 0.0 {
+            let page_x = (offset.x / bounds.size.width).round();
+            target.x = (page_x * bounds.size.width).clamp(0.0, max_x);
+        }
+        if bounds.size.height > 0.0 && max_y > 0.0 {
+            let page_y = (offset.y / bounds.size.height).round();
+            target.y = (page_y * bounds.size.height).clamp(0.0, max_y);
+        }
+    }
+
     let delegate: id = msg![env; this delegate];
+
+    if target != offset {
+        () = msg![env; this setContentOffset:target];
+        if delegate != nil {
+            let sel: SEL = env.objc.register_host_selector(
+                "scrollViewDidScroll:".to_string(),
+                &mut env.mem,
+            );
+            let responds: bool = msg![env; delegate respondsToSelector:sel];
+            if responds {
+                () = msg![env; delegate scrollViewDidScroll:this];
+            }
+        }
+    }
+
     if delegate != nil {
-        let sel: SEL = env.objc.register_host_selector(
+        let sel_drag: SEL = env.objc.register_host_selector(
+            "scrollViewDidEndDragging:willDecelerate:".to_string(),
+            &mut env.mem,
+        );
+        let responds_drag: bool = msg![env; delegate respondsToSelector:sel_drag];
+        if responds_drag {
+            () = msg![env; delegate scrollViewDidEndDragging:this willDecelerate:false];
+        }
+
+        let sel_end: SEL = env.objc.register_host_selector(
             "scrollViewDidEndDecelerating:".to_string(),
             &mut env.mem,
         );
-
-        let responds: bool = msg![env; delegate respondsToSelector:sel];
-        if responds {
+        let responds_end: bool = msg![env; delegate respondsToSelector:sel_end];
+        if responds_end {
             () = msg![env; delegate scrollViewDidEndDecelerating:this];
         }
     }
 }
 
 - (())touchesCancelled:(id)_touches withEvent:(id)_event {
+    let paging_enabled = env.objc.borrow::<UIScrollViewHostObject>(this).paging_enabled;
+    let offset: CGPoint = msg![env; this contentOffset];
+    let bounds: CGRect = msg![env; this bounds];
+    let content_size: CGSize = msg![env; this contentSize];
+
+    if paging_enabled {
+        let max_x = (content_size.width - bounds.size.width).max(0.0);
+        let max_y = (content_size.height - bounds.size.height).max(0.0);
+        let mut target = offset;
+
+        if bounds.size.width > 0.0 && max_x > 0.0 {
+            let page_x = (offset.x / bounds.size.width).round();
+            target.x = (page_x * bounds.size.width).clamp(0.0, max_x);
+        }
+        if bounds.size.height > 0.0 && max_y > 0.0 {
+            let page_y = (offset.y / bounds.size.height).round();
+            target.y = (page_y * bounds.size.height).clamp(0.0, max_y);
+        }
+
+        if target != offset {
+            () = msg![env; this setContentOffset:target];
+            let delegate: id = msg![env; this delegate];
+            if delegate != nil {
+                let sel: SEL = env.objc.register_host_selector(
+                    "scrollViewDidScroll:".to_string(),
+                    &mut env.mem,
+                );
+                let responds: bool = msg![env; delegate respondsToSelector:sel];
+                if responds {
+                    () = msg![env; delegate scrollViewDidScroll:this];
+                }
+            }
+        }
+    }
+
     let delegate: id = msg![env; this delegate];
     if delegate != nil {
         let sel: SEL = env.objc.register_host_selector(
             "scrollViewDidEndScrollingAnimation:".to_string(),
             &mut env.mem,
         );
-
         let responds: bool = msg![env; delegate respondsToSelector:sel];
         if responds {
             () = msg![env; delegate scrollViewDidEndScrollingAnimation:this];
         }
     }
 }
-
-@end
+    @end
 
 };
+
