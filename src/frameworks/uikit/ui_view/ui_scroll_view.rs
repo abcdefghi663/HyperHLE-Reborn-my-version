@@ -51,6 +51,7 @@ pub struct UIScrollViewHostObject {
     /// indicators. Per Apple's UIScrollView reference:
     /// https://developer.apple.com/documentation/uikit/uiscrollview/1619615-indicatorstyle
     indicator_style: UIScrollViewIndicatorStyle,
+    is_dragging: bool,
 }
 impl_HostObject_with_superclass!(UIScrollViewHostObject);
 
@@ -109,6 +110,7 @@ impl Default for UIScrollViewHostObject {
             scrolls_to_top: true,
             can_cancel_content_touches: true, // <-- ДОБАВЛЕНО
             indicator_style: 0,               // UIScrollViewIndicatorStyleDefault
+            is_dragging: false,
         }
     }
 }
@@ -351,7 +353,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     false
 }
 - (bool)isDragging {
-    false
+    env.objc.borrow::<UIScrollViewHostObject>(this).is_dragging
 }
 - (bool)isTracking {
     false
@@ -400,6 +402,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("UIScrollView content offset: old {:?}, new {:?}", offset, new_offset);
 
     if new_offset != offset {
+        env.objc.borrow_mut::<UIScrollViewHostObject>(this).is_dragging = true;
         () = msg![env; this setContentOffset:new_offset];
 
         let delegate: id = msg![env; this delegate];
@@ -450,3 +453,68 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+pub(super) fn finish_touch(env: &mut crate::Environment, this: id) {
+    let (paging_enabled, was_dragging) = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        let was_dragging = host.is_dragging;
+        host.is_dragging = false;
+        (host.paging_enabled, was_dragging)
+    };
+
+    let offset: CGPoint = msg![env; this contentOffset];
+    let bounds: CGRect = msg![env; this bounds];
+    let content_size: CGSize = msg![env; this contentSize];
+
+    let mut target = offset;
+    if paging_enabled {
+        let max_x = (content_size.width - bounds.size.width).max(0.0);
+        let max_y = (content_size.height - bounds.size.height).max(0.0);
+
+        if bounds.size.width > 0.0 && max_x > 0.0 {
+            let page_x = (offset.x / bounds.size.width).round();
+            target.x = (page_x * bounds.size.width).clamp(0.0, max_x);
+        }
+        if bounds.size.height > 0.0 && max_y > 0.0 {
+            let page_y = (offset.y / bounds.size.height).round();
+            target.y = (page_y * bounds.size.height).clamp(0.0, max_y);
+        }
+    }
+
+    let did_snap = target != offset;
+    let delegate: id = msg![env; this delegate];
+
+    if did_snap {
+        () = msg![env; this setContentOffset:target];
+        if delegate != nil {
+            let sel: SEL = env.objc.register_host_selector(
+                "scrollViewDidScroll:".to_string(),
+                &mut env.mem,
+            );
+            let responds: bool = msg![env; delegate respondsToSelector:sel];
+            if responds {
+                () = msg![env; delegate scrollViewDidScroll:this];
+            }
+        }
+    }
+
+    if (was_dragging || did_snap) && delegate != nil {
+        let sel_drag: SEL = env.objc.register_host_selector(
+            "scrollViewDidEndDragging:willDecelerate:".to_string(),
+            &mut env.mem,
+        );
+        let responds_drag: bool = msg![env; delegate respondsToSelector:sel_drag];
+        if responds_drag {
+            () = msg![env; delegate scrollViewDidEndDragging:this willDecelerate:false];
+        }
+
+        let sel_end: SEL = env.objc.register_host_selector(
+            "scrollViewDidEndDecelerating:".to_string(),
+            &mut env.mem,
+        );
+        let responds_end: bool = msg![env; delegate respondsToSelector:sel_end];
+        if responds_end {
+            () = msg![env; delegate scrollViewDidEndDecelerating:this];
+        }
+    }
+}
+
