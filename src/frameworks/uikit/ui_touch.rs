@@ -1372,6 +1372,12 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         let count: NSUInteger = msg![env; deliver count];
         if count != 0 {
             let _: () = msg![env; view touchesEnded:deliver withEvent:event];
+            let scroll_view_class: crate::objc::Class = msg_class![env; UIScrollView class];
+            let is_scroll_view: bool = msg![env; view isKindOfClass:scroll_view_class];
+            if is_scroll_view {
+                super::ui_view::ui_scroll_view::finish_touch(env, view);
+            }
+
             touchhle_send_cocos_touch_aliases_to_chain(env, view, "ended", deliver, event);
             log_touch_delivery("TOUCH-END", &TOUCH_ENDED_DIAGNOSTICS, count as usize);
         }
