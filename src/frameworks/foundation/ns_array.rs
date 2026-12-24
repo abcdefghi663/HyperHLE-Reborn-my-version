@@ -934,6 +934,28 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, object);
     env.objc.borrow_mut::<ArrayHostObject>(this).array.push(object);
 }
+- (())replaceObjectAtIndex:(NSUInteger)index withObject:(id)obj {
+    let len = env.objc.borrow::<ArrayHostObject>(this).array.len();
+    if index as usize >= len {
+        log!(
+            "Warning: NSArray replaceObjectAtIndex:withObject: index out of bounds (index {}, len {})",
+            index, len
+        );
+        return;
+    }
+    log_dbg!(
+        "Warning: replaceObjectAtIndex:withObject: called on immutable NSArray {:?}; \
+         performing mutation anyway for compatibility.",
+        this
+    );
+    retain(env, obj);
+    let object = std::mem::replace(
+        &mut env.objc.borrow_mut::<ArrayHostObject>(this).array[index as usize],
+        obj,
+    );
+    release(env, object);
+}
+
 
 // Private helper: replaces every element with its -copyWithZone:nil result.
 // Only called on the immutable subclass from initWithArray:copyItems:.
