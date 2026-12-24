@@ -307,6 +307,18 @@ fn init_common(env: &mut Environment, this: id) -> id {
     env.objc.borrow_mut::<UIViewHostObject>(this).layer = layer;
     env.framework_state.uikit.ui_view.views.push(this);
 
+    // Schedule the first draw without an explicit setNeedsDisplay for
+    // subclasses that override drawing callbacks.
+    let this_class = ObjC::read_isa(this, &env.mem);
+    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
+    if ["drawRect:", "drawLayer:inContext:", "displayLayer:"]
+        .into_iter()
+        .filter_map(|name| env.objc.lookup_selector(name))
+        .any(|sel| env.objc.class_overrides_method_of_superclass(this_class, sel, ui_view_class))
+    {
+        () = msg![env; layer setNeedsDisplay];
+    }
+
     this
 }
 
@@ -453,14 +465,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (Class)layerClass {
-    // Game engines that ship their own GL view classes (Gameloft's EAGLView,
-    // Cocos2d's CCEAGLView, etc.) override +layerClass to return CAEAGLLayer.
-    // Mirror that here so their backing layer is a real CAEAGLLayer: the EAGL
-    // fast-path presentation and find_fullscreen_eagl_layer() both depend on
-    // the layer being an EAGL layer, otherwise frames go through the RAM
-    // readback slow path (or never reach the screen at all - see the
-    // Asphalt 8 black-screen report).
-    env.objc.get_known_class("CAEAGLLayer", &mut env.mem)
+    env.objc.get_known_class("CALayer", &mut env.mem)
 }
 
 // MARK: - Class-level animation block API
@@ -634,7 +639,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let context_bits: u32 = msg![env; context_num unsignedIntValue];
     let context: MutPtr<()> = MutPtr::from_bits(context_bits);
-    let finished: bool = true;
+    let finished: id = msg_class![env; NSNumber numberWithBool:true];
 
     if delegate == nil {
         return;
@@ -864,6 +869,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     let key_bg = get_static_str(env, "UIBackgroundColor");
     let bg_color: id = if msg![env; coder containsValueForKey:key_bg] { msg![env; coder decodeObjectForKey:key_bg] } else { nil };
 
+    let key_alpha = get_static_str(env, "UIAlpha");
+    let alpha: CGFloat = if msg![env; coder containsValueForKey:key_alpha] { msg![env; coder decodeFloatForKey:key_alpha] } else { 1.0 };
+
+    let key_clips = get_static_str(env, "UIClipsToBounds");
+    let clips_to_bounds: bool = if msg![env; coder containsValueForKey:key_clips] { msg![env; coder decodeBoolForKey:key_clips] } else { false };
+
     let key_tag = get_static_str(env, "UITag");
     let tag: NSInteger = if msg![env; coder containsValueForKey:key_tag] { msg![env; coder decodeIntegerForKey:key_tag] } else { 0 };
 
@@ -912,6 +923,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this setHidden:hidden];
     () = msg![env; this setOpaque:opaque];
     if bg_color != nil { () = msg![env; this setBackgroundColor:bg_color]; }
+    () = msg![env; this setAlpha:alpha];
+    () = msg![env; this setClipsToBounds:clips_to_bounds];
 
     () = msg![env; this setTag:tag];
     () = msg![env; this setContentMode:content_mode];
@@ -975,7 +988,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setTag:(NSInteger)tag { env.objc.borrow_mut::<UIViewHostObject>(this).tag = tag; }
 
 - (NSInteger)contentMode { env.objc.borrow::<UIViewHostObject>(this).content_mode }
-- (())setContentMode:(NSInteger)content_mode { env.objc.borrow_mut::<UIViewHostObject>(this).content_mode = content_mode; }
+- (())setContentMode:(NSInteger)content_mode {
+    env.objc.borrow_mut::<UIViewHostObject>(this).content_mode = content_mode;
+    let gravity = match content_mode {
+        1 => "resizeAspect",      // ScaleAspectFit
+        2 => "resizeAspectFill",  // ScaleAspectFill
+        4 => "center",            // Center
+        5 => "bottom",            // Top
+        6 => "top",               // Bottom
+        7 => "left",              // Left
+        8 => "right",             // Right
+        9 => "bottomLeft",        // TopLeft
+        10 => "bottomRight",      // TopRight
+        11 => "topLeft",          // BottomLeft
+        12 => "topRight",         // BottomRight
+        _ => "resize",            // ScaleToFill, Redraw
+    };
+    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+    if let Some(sel) = env.objc.lookup_selector("setContentsGravity:") {
+        let responds: bool = msg![env; layer respondsToSelector:sel];
+        if responds {
+            let gravity = get_static_str(env, gravity);
+            () = msg![env; layer setContentsGravity:gravity];
+        }
+    }
+}
 
 - (NSUInteger)autoresizingMask { env.objc.borrow::<UIViewHostObject>(this).autoresizing_mask }
 - (())setAutoresizingMask:(NSUInteger)mask { env.objc.borrow_mut::<UIViewHostObject>(this).autoresizing_mask = mask; }
@@ -1657,7 +1694,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)clipsToBounds { env.objc.borrow::<UIViewHostObject>(this).clips_to_bounds }
-- (())setClipsToBounds:(bool)clips { env.objc.borrow_mut::<UIViewHostObject>(this).clips_to_bounds = clips; }
+- (())setClipsToBounds:(bool)clips {
+    let host = env.objc.borrow_mut::<UIViewHostObject>(this);
+    host.clips_to_bounds = clips;
+    let layer = host.layer;
+    if let Some(sel) = env.objc.lookup_selector("setMasksToBounds:") {
+        let responds: bool = msg![env; layer respondsToSelector:sel];
+        if responds {
+            () = msg![env; layer setMasksToBounds:clips];
+        }
+    }
+}
 
 - (())setStyle:(u32)_style { }
 - (id)context { nil }
