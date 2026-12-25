@@ -1064,7 +1064,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
                 "[UI-DIAG] tap ({:.1},{:.1}) -> {} ({:?}) frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2} sup={} ({:?}) subviews={}",
                 lx, ly, diag_class_name, view, vx, vy, vw, vh, vuie, vhidden, valpha, sup_name, sup, sub_count
             );
-            if diag_class_name == "UIView" || diag_class_name == "UIWindow" {
+            if sub_count > 0 {
                 let limit = sub_count.min(10);
                 for si in 0..limit {
                     let child: id = msg![env; subviews objectAtIndex:si];
@@ -1078,10 +1078,35 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
                     let chidden: bool = msg![env; child isHidden];
                     let cuie: bool = msg![env; child isUserInteractionEnabled];
                     let calpha: f32 = msg![env; child alpha];
+                    let cp: CGPoint = msg![env; child convertPoint:location_in_window fromView:view];
+                    let cpx = cp.x;
+                    let cpy = cp.y;
+                    let gsubs: id = msg![env; child subviews];
+                    let gcount: NSUInteger = msg![env; gsubs count];
                     log!(
-                        "[UI-DIAG]   sub[{}]={} ({:?}) frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2}",
-                        si, cname, child, cx, cy, cw, ch, cuie, chidden, calpha
+                        "[UI-DIAG]   sub[{}]={} ({:?}) frame=({:.1},{:.1},{:.1},{:.1}) pt=({:.1},{:.1}) uie={} hidden={} alpha={:.2} subs={}",
+                        si, cname, child, cx, cy, cw, ch, cpx, cpy, cuie, chidden, calpha, gcount
                     );
+                    if diag_class_name == "EAGLView" && gcount > 0 {
+                        let glimit = gcount.min(10);
+                        for gi in 0..glimit {
+                            let gc: id = msg![env; gsubs objectAtIndex:gi];
+                            let gcc: crate::objc::Class = msg![env; gc class];
+                            let gcname = env.objc.get_class_name(gcc).to_owned();
+                            let gcf: CGRect = msg![env; gc frame];
+                            let gcx = gcf.origin.x;
+                            let gcy = gcf.origin.y;
+                            let gcw = gcf.size.width;
+                            let gch = gcf.size.height;
+                            let gchidden: bool = msg![env; gc isHidden];
+                            let gcuie: bool = msg![env; gc isUserInteractionEnabled];
+                            let gcalpha: f32 = msg![env; gc alpha];
+                            log!(
+                                "[UI-DIAG]     sub2[{}]={} ({:?}) frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2}",
+                                gi, gcname, gc, gcx, gcy, gcw, gch, gcuie, gchidden, gcalpha
+                            );
+                        }
+                    }
                 }
             }
         }
