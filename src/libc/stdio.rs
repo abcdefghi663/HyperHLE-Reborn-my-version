@@ -275,6 +275,27 @@ fn fopen(env: &mut Environment, filename: ConstPtr<u8>, mode: ConstPtr<u8>) -> M
     }
 }
 
+/// `FILE *fdopen(int fd, const char *mode)` — wrap an already-open
+/// descriptor. The mode string is advisory here; the descriptor's flags were
+/// fixed at open() time.
+fn fdopen(env: &mut Environment, fd: posix_io::FileDescriptor, _mode: ConstPtr<u8>) -> MutPtr<FILE> {
+    if !env.libc_state.posix_io.is_fd_open(fd) {
+        set_errno(env, EBADF);
+        return Ptr::null();
+    }
+    let res = env.mem.alloc_and_write(FILE { fd });
+    State::get_mut(env).file_streams.insert(
+        res,
+        FILEHostObject {
+            pushbacks: Vec::new(),
+            error: false,
+            lock_count: 0,
+            owning_thread: None,
+        },
+    );
+    res
+}
+
 fn freopen(
     env: &mut Environment,
     filename: ConstPtr<u8>,
@@ -397,10 +418,6 @@ fn fread(
                 return 0;
             }
         };
-        if total_size == 0 {
-            return 0;
-        }
-        let FILE { fd } = env.mem.read(file_ptr);
         let FILEHostObject {
             ref mut pushbacks, ..
         } = env
@@ -411,13 +428,16 @@ fn fread(
             let to_copy = pushbacks.len().min(total_size as usize);
             let offset = pushbacks.len() - to_copy;
 
-            pushbacks[offset..].reverse();
+            _ = &pushbacks[offset..].reverse();
             let to_copy: GuestUSize = to_copy.try_into().unwrap();
             env.mem
                 .bytes_at_mut(buffer.cast(), to_copy)
                 .copy_from_slice(&pushbacks[offset..]);
             pushbacks.truncate(offset);
 
+            if total_size == to_copy {
+                return total_size;
+            }
             total_size -= to_copy;
             let ptr: MutPtr<u8> = buffer.cast();
             buffer = (ptr + to_copy).cast();
@@ -425,15 +445,7 @@ fn fread(
         } else {
             0
         };
-        // ungetc rewinds the descriptor for each pushed-back byte. Consume those
-        // positions before reading from the descriptor again, as fgetc does.
-        if already_read != 0 && posix_io::lseek(env, fd, off_t::from(already_read), SEEK_CUR) < 0 {
-            env.libc_state
-                .stdio
-                .get_file_host_obj_mut(&mut env.mem, file_ptr)
-                .error = true;
-            return already_read / item_size;
-        }
+        let FILE { fd } = env.mem.read(file_ptr);
         // Real stdio `fread` keeps issuing read(2) calls until it has satisfied the
         // full request, hit end-of-file, or hit an error, and it sets the stream's
         // EOF indicator when a read returns 0 before the request is filled. A
@@ -1252,6 +1264,7 @@ pub const CONSTANTS: ConstantExports = &[
 pub const FUNCTIONS: FunctionExports = &[
     // Standard C functions
     export_c_func!(fopen(_, _)),
+    export_c_func!(fdopen(_, _)),
     export_c_func!(freopen(_, _, _)),
     export_c_func!(fread(_, _, _, _)),
     export_c_func!(fgetc(_)),
