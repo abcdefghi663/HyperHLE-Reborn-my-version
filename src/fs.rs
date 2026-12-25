@@ -31,22 +31,12 @@ pub use bundle::BundleData;
 
 use crate::fs::bundle::{IpaFile, IpaFileRef};
 use crate::paths;
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::UNIX_EPOCH;
-
-/// Signed nanoseconds keep pre-1970 guest timestamps representable.
-pub(crate) fn unix_nanos(time: std::time::SystemTime) -> i128 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(delta) => delta.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    }
-}
 
 /// The actual location of a file outside the virtual filesystem, e.g. a host
 /// file path.
@@ -58,8 +48,6 @@ enum FileLocation {
     IpaFileRef(IpaFileRef),
     /// Name of a resource file bundled with touchHLE. Read only.
     ResourceFilePath(String),
-    /// Emulated random character device, identified by its Darwin minor number.
-    RandomDevice(u32),
 }
 
 #[derive(Debug)]
@@ -76,7 +64,6 @@ pub enum FsError {
 #[derive(Debug)]
 pub enum FsNodeType {
     File,
-    CharacterDevice,
     Directory,
 }
 
@@ -150,44 +137,6 @@ impl FsNode {
         assert!(children.insert(String::from(name), child).is_none());
         self
     }
-    fn dev_dir() -> Self {
-        // Darwin registers two character devices with the same implementation.
-        // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/dev/random/randomdev.c
-        let random_device = |minor| FsNode::File {
-            location: FileLocation::RandomDevice(minor),
-            writeable: true,
-        };
-        Self::dir()
-            .with_child("random", random_device(0))
-            .with_child("urandom", random_device(1))
-    }
-
-    fn node_type(&self) -> FsNodeType {
-        match self {
-            FsNode::File { location: FileLocation::RandomDevice(_), .. } => {
-                FsNodeType::CharacterDevice
-            }
-            FsNode::File { .. } => FsNodeType::File,
-            FsNode::Directory { .. } => FsNodeType::Directory,
-        }
-    }
-
-    fn default_mode(&self) -> u16 {
-        match self.node_type() {
-            FsNodeType::Directory => 0o755,
-            FsNodeType::File => 0o644,
-            FsNodeType::CharacterDevice => 0o666,
-        }
-    }
-
-    fn mode_is_mutable(&self) -> bool {
-        matches!(
-            self,
-            Self::Directory { writeable: Some(_), .. }
-                | Self::File { location: FileLocation::Path(_), writeable: true }
-        )
-    }
-
     fn bundle_zip_file(file_ref: IpaFileRef) -> Self {
         FsNode::File {
             location: FileLocation::IpaFileRef(file_ref),
@@ -374,19 +323,6 @@ impl std::borrow::Borrow<GuestPath> for GuestPathBuf {
     }
 }
 
-/// HFSX catalog entries use binary UTF-16 name order on case-sensitive
-/// volumes. Preserve that order instead of leaking HashMap's random order to
-/// readdir, NSDirectoryEnumerator and NSBundle resource arrays.
-/// https://developer.apple.com/library/archive/technotes/tn/tn1150.html#CatalogFile
-fn ordered_directory_entries(children: &HashMap<String, FsNode>) -> Vec<(&str, &FsNode)> {
-    let mut entries: Vec<_> = children
-        .iter()
-        .map(|(name, node)| (name.as_str(), node))
-        .collect();
-    entries.sort_unstable_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
-    entries
-}
-
 fn apply_path_component<'a>(components: &mut Vec<&'a str>, component: &'a str) {
     match component {
         "" => (),
@@ -453,26 +389,6 @@ pub fn resolve_path<'a>(path: &'a GuestPath, relative_to: Option<&'a GuestPath>)
                 components = components[real_start..].to_vec();
             }
         }
-    }
-
-    // --- Canonical `/private/…` spelling (iPhone OS layout) ---
-    // On iPhone OS the writable system trees really live under `/private`:
-    // `/var` is a symlink to `/private/var`, `/etc` to `/private/etc` and
-    // `/tmp` to `/private/var/tmp` (see Apple's "File System Programming
-    // Guide", iOS directory layout, and `man 1 hier`). Frameworks hand out the
-    // canonical spelling: Unity's `Application.persistentDataPath` is
-    // `/private/var/mobile/Applications/<uuid>/Documents` on iOS, while
-    // `Application.dataPath` uses `/var/mobile/Applications/…`. Both must name
-    // the same files. touchHLE's virtual filesystem keeps those trees at the
-    // root, so drop the `/private` prefix here — this is the one place every
-    // lookup, creation and enumeration goes through.
-    if components.len() >= 2
-        && components[0].eq_ignore_ascii_case("private")
-        && (components[1].eq_ignore_ascii_case("var")
-            || components[1].eq_ignore_ascii_case("etc")
-            || components[1].eq_ignore_ascii_case("tmp"))
-    {
-        components.remove(0);
     }
 
     log_dbg!("=> {:?}", components);
@@ -545,54 +461,79 @@ fn handle_open_err<T, E: std::fmt::Display, P: std::fmt::Debug>(
     }
 }
 
-/// Open a host file backing a guest file. Guest apps routinely open files that
-/// their sandbox manifest lists but the host has not materialized yet (SQLite
-/// journal files, lazily created caches). When the host file is missing but the
-/// guest asked for write access, create the missing parent directories and the
-/// file instead of treating it as an emulator bug.
-fn open_backing_file(
-    host_path: &std::path::Path,
-    read: bool,
-    write: bool,
-    append: bool,
-    truncate: bool,
-) -> std::fs::File {
-    let open = |create: bool, truncate: bool| {
-        std::fs::OpenOptions::new()
-            .read(read || create)
-            .write(write || create)
-            .append(append)
-            .create(create)
-            .truncate(truncate)
-            .open(host_path)
-    };
-    match open(false, truncate) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && (write || append) => {
-            if let Some(parent) = host_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match open(true, truncate) {
-                Ok(file) => {
-                    log!(
-                        "Guest opened a write-mode file that did not exist on the host; created {:?}",
-                        host_path
-                    );
-                    file
-                }
-                Err(e) => handle_open_err(Err::<std::fs::File, _>(e), host_path),
-            }
-        }
-        Err(e) => handle_open_err(Err::<std::fs::File, _>(e), host_path),
-    }
+/// Backing for the guest's `/dev/random` and `/dev/urandom` character devices.
+///
+/// On Apple platforms (iOS/macOS) both device nodes are identical: a
+/// non-blocking kernel CSPRNG that draws from a single entropy pool and never
+/// returns an error or a short read (see the `random(4)` manual page). We
+/// mirror that behaviour by pulling bytes from the host operating system's own
+/// `/dev/urandom` when it exists (Android, Linux and macOS — touchHLE's primary
+/// targets), falling back to a seeded xorshift64* generator on hosts that lack
+/// the device (e.g. Windows) so a read can never fail.
+#[derive(Debug)]
+pub struct RandomFile {
+    /// Host `/dev/urandom` handle, when available, for genuine OS entropy.
+    host_source: Option<File>,
+    /// State for the portable fallback generator. Never zero.
+    prng_state: u64,
 }
 
-/// An open descriptor for a guest random character device.
-#[derive(Debug, Clone, Copy)]
-pub struct RandomFile {
-    pub(crate) minor: u32,
-    readable: bool,
-    writeable: bool,
+impl RandomFile {
+    fn new() -> RandomFile {
+        // Seed the fallback generator from several host entropy sources so it
+        // is still well-varied on platforms without a host random device.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15; // fractional bits of phi
+        if let Ok(dur) = std::time::SystemTime::now().duration_since(UNIX_EPOCH) {
+            seed ^= dur.as_nanos() as u64;
+        }
+        // Mix in an address that varies with ASLR each run.
+        let local = 0u8;
+        seed ^= (&local as *const u8) as u64;
+        RandomFile {
+            host_source: File::open("/dev/urandom").ok(),
+            prng_state: seed | 1,
+        }
+    }
+
+    /// xorshift64* — a fast, well-distributed non-cryptographic generator used
+    /// only as a fallback when the host has no random device.
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.prng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.prng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn fill_from_prng(&mut self, buf: &mut [u8]) {
+        for chunk in buf.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+
+    /// Fill `buf` completely with random bytes, matching the Apple semantics of
+    /// never returning a short read.
+    fn fill(&mut self, buf: &mut [u8]) -> usize {
+        if let Some(file) = self.host_source.as_mut() {
+            match file.read(buf) {
+                Ok(n) if n == buf.len() => return n,
+                Ok(n) => {
+                    // The host `/dev/urandom` should never short-read, but be
+                    // defensive and top up the remainder from the fallback.
+                    self.fill_from_prng(&mut buf[n..]);
+                    return buf.len();
+                }
+                Err(_) => {
+                    // Stop using the broken handle and fall back below.
+                    self.host_source = None;
+                }
+            }
+        }
+        self.fill_from_prng(buf);
+        buf.len()
+    }
 }
 
 /// Like [File] but for the guest filesystem.
@@ -630,17 +571,9 @@ impl PipeBuffer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsoleStream {
-    Input,
-    Output,
-    Error,
-}
-
 #[derive(Debug)]
 pub enum GuestFile {
     Directory,
-    Console(ConsoleStream),
     File(File),
     IpaBundleFile(IpaFile),
     ResourceFile(paths::ResourceFile),
@@ -677,12 +610,9 @@ impl GuestFile {
         GuestFile::Directory
     }
 
-    fn random(minor: u32, readable: bool, writeable: bool) -> GuestFile {
-        GuestFile::Random(RandomFile {
-            minor,
-            readable,
-            writeable,
-        })
+    /// Construct a `/dev/random` / `/dev/urandom` character device.
+    pub fn random() -> GuestFile {
+        GuestFile::Random(RandomFile::new())
     }
 
     pub fn sync_all(&self) -> std::io::Result<()> {
@@ -694,7 +624,7 @@ impl GuestFile {
                 Ok(())
             }
             // Syncing a character device is a no-op.
-            GuestFile::Console(_) | GuestFile::Random(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Ok(()),
+            GuestFile::Random(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Ok(()),
             GuestFile::Socket => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "Sync operation not supported on socket",
@@ -712,7 +642,7 @@ impl GuestFile {
                 std::io::ErrorKind::IsADirectory,
                 "Attempt to resize a directory as a guest file",
             )),
-            GuestFile::Console(_) | GuestFile::Random(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => {
+            GuestFile::Random(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     "Attempt to resize a character device or pipe",
@@ -741,7 +671,6 @@ impl GuestFile {
             self,
             GuestFile::Socket
                 | GuestFile::Random(_)
-                | GuestFile::Console(_)
                 | GuestFile::PipeRead(_)
                 | GuestFile::PipeWrite(_)
         )
@@ -771,8 +700,10 @@ impl GuestFile {
                 ))
             }
             GuestFile::Directory => Ok(GuestFile::Directory),
-            GuestFile::Console(stream) => Ok(GuestFile::Console(*stream)),
-            GuestFile::Random(device) => Ok(GuestFile::Random(*device)),
+            // A fresh, independent random source is an acceptable duplicate:
+            // both handles yield unrelated random bytes, just like the kernel
+            // device.
+            GuestFile::Random(_) => Ok(GuestFile::random()),
             GuestFile::PipeRead(pipe) => {
                 pipe.borrow_mut().read_handles += 1;
                 Ok(GuestFile::PipeRead(pipe.clone()))
@@ -809,19 +740,9 @@ impl Read for GuestFile {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             GuestFile::File(file) => file.read(buf),
-            GuestFile::Console(ConsoleStream::Input) => Ok(0),
-            GuestFile::Console(_) => Err(std::io::Error::from_raw_os_error(::libc::EBADF)),
             GuestFile::IpaBundleFile(file) => file.read(buf),
             GuestFile::ResourceFile(file) => file.get().read(buf),
-            GuestFile::Random(device) => {
-                if !device.readable {
-                    return Err(std::io::Error::from_raw_os_error(::libc::EBADF));
-                }
-                // Get all requested bytes from the host OS CSPRNG on every platform.
-                getrandom::getrandom(buf)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-                Ok(buf.len())
-            },
+            GuestFile::Random(random) => Ok(random.fill(buf)),
             GuestFile::PipeRead(pipe) => {
                 let mut pipe = pipe.borrow_mut();
                 if buf.is_empty() {
@@ -842,7 +763,10 @@ impl Read for GuestFile {
                 }
                 Ok(count)
             }
-            GuestFile::PipeWrite(_) => Err(std::io::Error::from_raw_os_error(::libc::EBADF)),
+            GuestFile::PipeWrite(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "attempt to read from the write end of a pipe",
+            )),
             GuestFile::Directory => Err(std::io::Error::new(
                 std::io::ErrorKind::IsADirectory,
                 "Attempt to read from a directory as a guest file",
@@ -862,21 +786,18 @@ impl Write for GuestFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             GuestFile::File(file) => file.write(buf),
-            GuestFile::Console(ConsoleStream::Input) => Err(std::io::Error::from_raw_os_error(::libc::EBADF)),
-            GuestFile::Console(ConsoleStream::Output) => std::io::stdout().write(buf),
-            GuestFile::Console(ConsoleStream::Error) => std::io::stderr().write(buf),
             GuestFile::IpaBundleFile(_) | GuestFile::ResourceFile(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Attempt to write to a read-only file",
             )),
-            GuestFile::Random(device) => {
-                if !device.writeable {
-                    return Err(std::io::Error::from_raw_os_error(::libc::EBADF));
-                }
-                // Consume writes without passing guest input to the host entropy pool.
-                Ok(buf.len())
-            },
-            GuestFile::PipeRead(_) => Err(std::io::Error::from_raw_os_error(::libc::EBADF)),
+            // Writing to the random device is permitted on Apple platforms
+            // (it stirs the entropy pool). We accept and discard the bytes so
+            // apps that write a seed never fail.
+            GuestFile::Random(_) => Ok(buf.len()),
+            GuestFile::PipeRead(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "attempt to write to the read end of a pipe",
+            )),
             GuestFile::PipeWrite(pipe) => {
                 let mut pipe = pipe.borrow_mut();
                 if pipe.read_handles == 0 {
@@ -908,9 +829,7 @@ impl Write for GuestFile {
                 std::io::ErrorKind::PermissionDenied,
                 "Attempt to flush a read-only file",
             )),
-            GuestFile::Console(ConsoleStream::Output) => std::io::stdout().flush(),
-            GuestFile::Console(ConsoleStream::Error) => std::io::stderr().flush(),
-            GuestFile::Console(ConsoleStream::Input) | GuestFile::Random(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Ok(()),
+            GuestFile::Random(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Ok(()),
             GuestFile::Directory => Err(std::io::Error::new(
                 std::io::ErrorKind::IsADirectory,
                 "Attempt to flush a directory as a guest file",
@@ -944,7 +863,7 @@ impl Seek for GuestFile {
             // Seeking a character device is a no-op: the offset is
             // meaningless, so report position 0 rather than failing.
             GuestFile::Random(_) => Ok(0),
-            GuestFile::Console(_) | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Err(std::io::Error::new(
+            GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "attempt to seek a pipe",
             )),
@@ -968,10 +887,6 @@ pub struct Fs {
     /// When a guest app writes to a read-only IPA bundle file, the file is
     /// first extracted here and the VFS node is upgraded to a writable Path.
     cow_dir: Option<PathBuf>,
-    // Keep guest permissions independent of the host's uid and filesystem.
-    // In particular, some Android and Windows volumes cannot store Unix modes.
-    mode_file: Option<PathBuf>,
-    modes: BTreeMap<String, Rc<Cell<u16>>>,
 }
 
 fn read_be_uint(bytes: &[u8], start: usize, size: usize) -> Option<u64> {
@@ -1006,13 +921,11 @@ fn read_bplist_string(bytes: &[u8], offset: usize) -> Option<String> {
         (low as usize, offset + 1)
     };
     match kind {
-        // ASCII string
         0x5 => {
             let end = data_start.checked_add(count)?;
             let slice = bytes.get(data_start..end)?;
             Some(String::from_utf8_lossy(slice).into_owned())
         }
-        // UTF-16BE string
         0x6 => {
             let byte_len = count.checked_mul(2)?;
             let end = data_start.checked_add(byte_len)?;
@@ -1176,8 +1089,10 @@ impl Fs {
         let bundle_id = sandbox_id.as_str();
         const FAKE_UUID: &str = "00000000-0000-0000-0000-000000000000";
         let home_directory = APPLICATIONS.join(FAKE_UUID);
+        // As on iPhone OS 2 and iOS 4, apps start in `/`. Some games rely on
+        // it and open paths like `var/mobile/...` relative to it.
+        let working_directory = GuestPathBuf::from("/".to_string());
         let bundle_guest_path = home_directory.join(&bundle_dir_name);
-        let working_directory = bundle_guest_path.clone();
 
         let directories = ["Documents", "Library", "tmp"];
         let host_path_directories = directories.map(|dir| {
@@ -1209,12 +1124,17 @@ impl Fs {
                 None
             }
         });
-        if let Some(library) = &host_path_directories[1] {
-            for subdirectory in ["Caches", "Preferences"] {
-                let path = library.join(subdirectory);
-                fs::create_dir_all(&path).unwrap_or_else(|error| {
-                    panic!("Could not create app library directory {path:?}: {error:?}")
-                });
+        if !read_only_mode {
+            // Special case: Some apps may create save files at
+            // Library/Preferences at the start, thus presence of that
+            // directory is expected
+            let path = paths::user_data_base_path()
+                .join(paths::SANDBOX_DIR)
+                .join(bundle_id)
+                .join("Library")
+                .join("Preferences");
+            if let Err(e) = std::fs::create_dir_all(&path) {
+                panic!("Could not create documents sub-directory for app at {path:?}: {e:?}");
             }
         }
 
@@ -1377,7 +1297,6 @@ impl Fs {
         // runs (matching the behaviour real iOS would show after the app
         // modifies its own bundle, which is impossible on a real device but
         // some games assume it works).
-        let mut root = root;
         let cow_dir = if !read_only_mode {
             let path = paths::user_data_base_path()
                 .join(paths::SANDBOX_DIR)
@@ -1391,81 +1310,29 @@ impl Fs {
                 );
                 None
             } else {
-                Self::overlay_cow_directory(&mut root, &path);
                 Some(path)
             }
         } else {
             None
         };
 
-        let mut fs = Fs {
-            root: root.with_child("dev", FsNode::dev_dir()),
+        let fs = Fs {
+            root,
             working_directory,
             home_directory,
             cow_dir,
-            mode_file: (!read_only_mode).then(|| {
-                paths::user_data_base_path()
-                    .join(paths::SANDBOX_DIR)
-                    .join(bundle_id)
-                    .join(".file-modes.json")
-            }),
-            modes: BTreeMap::new(),
         };
-        if let Some(file) = fs.mode_file.as_ref().and_then(|path| fs::File::open(path).ok()) {
-            match serde_json::from_reader::<_, BTreeMap<String, u16>>(file) {
-                Ok(modes) => {
-                    fs.modes = modes.into_iter()
-                        .filter(|(key, _)| fs.lookup_node(GuestPath::new(key)).is_some())
-                        .map(|(key, mode)| (key, Rc::new(Cell::new(mode & 0o7777))))
-                        .collect();
-                }
-                Err(error) => log!("Could not load guest file modes: {error}"),
-            };
-        }
         assert!(fs.lookup_node(&bundle_guest_path).is_some());
         (fs, bundle_guest_path)
-    }
-
-    fn overlay_cow_directory(node: &mut FsNode, host_dir: &Path) {
-        let FsNode::Directory { children, .. } = node else {
-            return;
-        };
-        let Ok(entries) = std::fs::read_dir(host_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let entry_path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                if let Some(child_node) = children.get_mut(&name) {
-                    Self::overlay_cow_directory(child_node, &entry_path);
-                }
-            } else if file_type.is_file() && children.contains_key(&name) {
-                children.insert(
-                    name,
-                    FsNode::File {
-                        location: FileLocation::Path(entry_path),
-                        writeable: true,
-                    },
-                );
-            }
-        }
     }
 
     /// Create a fake filesystem (see [crate::Environment::new_without_app]).
     pub fn new_fake_fs() -> Fs {
         Fs {
-            root: FsNode::dir().with_child("dev", FsNode::dev_dir()),
+            root: FsNode::dir(),
             working_directory: GuestPathBuf::from(String::new()),
             home_directory: GuestPathBuf::from(String::new()),
             cow_dir: None,
-            mode_file: None,
-            modes: BTreeMap::new(),
         }
     }
 
@@ -1641,81 +1508,27 @@ impl Fs {
         None
     }
 
-    fn mode_key(&self, path: &GuestPath) -> String {
-        format!("/{}", resolve_path(path, Some(&self.working_directory)).join("/"))
-    }
-
-    fn save_modes(&self) -> std::io::Result<()> {
-        let Some(path) = &self.mode_file else {
-            return Ok(());
-        };
-        // The scratch file is beside the database, outside the guest tree.
-        let temporary = path.with_extension("tmp");
-        let file = File::create(&temporary)?;
-        let modes: BTreeMap<_, _> = self.modes.iter().filter_map(|(key, mode)| {
-            let default = self.lookup_node(GuestPath::new(key))?.default_mode();
-            (mode.get() != default).then(|| (key, mode.get()))
-        }).collect();
-        serde_json::to_writer(file, &modes)?;
-        fs::rename(temporary, path)
-    }
-
-    pub(crate) fn mode_and_owner(&self, path: &GuestPath) -> Option<(u16, bool)> {
-        let node = self.lookup_node(path)?;
-        let default = node.default_mode();
-        let app_owned = node.mode_is_mutable();
-        let mode = if app_owned && !self.modes.is_empty() {
-            self.modes.get(&self.mode_key(path)).map_or(default, |mode| mode.get())
-        } else {
-            default
-        };
-        Some((mode, app_owned))
-    }
-
-    pub(crate) fn mode_handle(&mut self, path: &GuestPath) -> Option<Rc<Cell<u16>>> {
-        let node = self.lookup_node(path)?;
-        if !node.mode_is_mutable() {
-            return None;
-        }
-        let default = node.default_mode();
-        let key = self.mode_key(path);
-        Some(self.modes.entry(key).or_insert_with(|| Rc::new(Cell::new(default))).clone())
-    }
-
-    pub(crate) fn set_mode(&mut self, path: &GuestPath, mode: u16) -> Result<(), FsError> {
-        let path = self.resolve_case_insensitive_path(path).ok_or(FsError::DoesNotExist)?;
-        let handle = self.mode_handle(&path).ok_or(FsError::AccessDenied)?;
-        self.set_open_mode(&handle, mode)
-    }
-
-    pub(crate) fn set_open_mode(&self, handle: &Rc<Cell<u16>>, mode: u16) -> Result<(), FsError> {
-        let mode = mode & 0o7777;
-        let old_mode = handle.replace(mode);
-        if mode != old_mode && self.modes.values().any(|entry| Rc::ptr_eq(entry, handle)) {
-            if let Err(error) = self.save_modes() {
-                handle.set(old_mode);
-                log!("Could not save guest file modes: {error}");
-                return Err(FsError::AccessDenied);
-            }
-        }
-        Ok(())
-    }
-
     /// Returns access information about the file/directory at the path
     /// (exists, read, write, execute)
     pub fn access(&self, path: &GuestPath) -> (bool, bool, bool, bool) {
-        let Some((mode, app_owned)) = self.mode_and_owner(path) else {
-            return (false, false, false, false);
-        };
-        let permissions = if app_owned { mode >> 6 } else { mode };
-        let writable = app_owned || self.random_device_minor(path).is_some();
-        (true, permissions & 4 != 0, writable && permissions & 2 != 0, permissions & 1 != 0)
+        match self.lookup_node(path) {
+            None => (false, false, false, false),
+            Some(node) => match node {
+                FsNode::File {
+                    location: _,
+                    writeable,
+                } => (true, true, *writeable, false),
+                FsNode::Directory {
+                    children: _,
+                    writeable,
+                } => (true, true, writeable.is_some(), true),
+            },
+        }
     }
 
     /// Like [Path::is_file] but for the guest filesystem.
     pub fn is_file(&self, path: &GuestPath) -> bool {
-        self.lookup_node(path)
-            .is_some_and(|node| matches!(node.node_type(), FsNodeType::File))
+        matches!(self.lookup_node(path), Some(FsNode::File { .. }))
     }
 
     /// Like [Path::is_dir] but for the guest dirsystem.
@@ -1723,37 +1536,55 @@ impl Fs {
         matches!(self.lookup_node(path), Some(FsNode::Directory { .. }))
     }
 
-    pub(crate) fn random_device_minor(&self, path: &GuestPath) -> Option<u32> {
-        match self.lookup_node(path) {
-            Some(FsNode::File {
-                location: FileLocation::RandomDevice(minor),
-                ..
-            }) => Some(*minor),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn file_times(&self, path: &GuestPath) -> Result<(i128, i128), ()> {
-        let path = match self.lookup_node(path).ok_or(())? {
-            FsNode::File { location: FileLocation::Path(path), .. } => path,
-            FsNode::Directory { writeable: Some(path), .. } => path,
-            FsNode::File { location: FileLocation::IpaFileRef(file), .. } => {
-                // ZIP stores a single local timestamp. As elsewhere in the
-                // emulator, interpret that timestamp in GMT.
-                let modified = i128::from(file.get_last_modified()) * 1_000_000_000;
-                return Ok((modified, modified));
-            }
-            _ => return Ok((0, 0)),
-        };
-        let metadata = fs::metadata(path).map_err(|_| ())?;
-        let modified = metadata.modified().map_err(|_| ())?;
-        let accessed = metadata.accessed().unwrap_or(modified);
-        Ok((unix_nanos(accessed), unix_nanos(modified)))
-    }
-
     pub fn modified(&self, path: &GuestPath) -> Result<i64, ()> {
-        let (_, modified) = self.file_times(path)?;
-        Ok(modified.div_euclid(1_000_000_000) as i64)
+        // TODO: error handling
+        let node = self.lookup_node(path).ok_or(())?;
+        match node {
+            FsNode::File { location, .. } => match location {
+                // Note: the returned time is consistent with 'Date' and 'Time'
+                // of files inside IPA archive as reported by 7-zip.
+                // But it can be few hours off in comparison with modification
+                // time reported by NSFileModificationDate for app bundle files
+                // and changes if system timezone changes and apps gets
+                // re-installed!
+                // This shouldn't be a big problem as we're always assuming
+                // GMT in the codebase right now.
+                // TODO: double check that when we support different timezones
+                FileLocation::IpaFileRef(ipa_file_ref) => {
+                    Ok(ipa_file_ref.get_last_modified().into())
+                }
+                FileLocation::Path(path) => {
+                    // TODO: account for the current timezone, here it's in GMT
+                    fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .map(|t| {
+                            t.duration_since(UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs()
+                                .try_into()
+                                .unwrap()
+                        })
+                        .map_err(|_| ())
+                }
+                FileLocation::ResourceFilePath(_) => Ok(0),
+            },
+            FsNode::Directory { writeable, .. } => {
+                if let Some(host_path) = writeable {
+                    fs::metadata(host_path)
+                        .and_then(|m| m.modified())
+                        .map(|t| {
+                            t.duration_since(UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs()
+                                .try_into()
+                                .unwrap()
+                        })
+                        .map_err(|_| ())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
     }
 
     pub fn size(&self, path: &GuestPath) -> Result<u64, ()> {
@@ -1761,7 +1592,6 @@ impl Fs {
         let node = self.lookup_node(path).ok_or(())?;
         match node {
             FsNode::File { location, .. } => match location {
-                FileLocation::RandomDevice(_) => Ok(0),
                 FileLocation::IpaFileRef(ipa_file_ref) => Ok(ipa_file_ref.get_size()),
                 FileLocation::Path(path) => {
                     fs::metadata(path).map(|meta| meta.len()).map_err(|_| ())
@@ -1793,9 +1623,7 @@ impl Fs {
         let Some(FsNode::Directory { children, .. }) = self.lookup_node(path.as_ref()) else {
             return Err(());
         };
-        Ok(ordered_directory_entries(children)
-            .into_iter()
-            .map(|(name, _)| name))
+        Ok(children.keys().map(|name| name.as_str()))
     }
 
     /// Similar to [Fs::enumerate], but also returns fs node type.
@@ -1806,9 +1634,15 @@ impl Fs {
         let Some(FsNode::Directory { children, .. }) = self.lookup_node(path.as_ref()) else {
             return Err(());
         };
-        Ok(ordered_directory_entries(children)
-            .into_iter()
-            .map(|(name, node)| (name, node.node_type())))
+        Ok(children.iter().map(|(name, node)| {
+            (
+                name.as_str(),
+                match node {
+                    FsNode::File { .. } => FsNodeType::File,
+                    FsNode::Directory { .. } => FsNodeType::Directory,
+                },
+            )
+        }))
     }
 
     /// Recursively list the paths of files/directories in a directory.
@@ -1823,14 +1657,14 @@ impl Fs {
 
         let mut paths = Vec::new();
         let mut component_stack: Vec<&str> = Vec::new();
-        let mut iterator_stack = vec![ordered_directory_entries(children).into_iter()];
+        let mut iterator_stack = vec![children.iter()];
         loop {
             let current_iterator = iterator_stack.last_mut().unwrap();
             if let Some((next_component, next_node)) = current_iterator.next() {
                 component_stack.push(next_component);
                 paths.push(GuestPathBuf::from(component_stack.join("/")));
                 if let FsNode::Directory { children, .. } = next_node {
-                    iterator_stack.push(ordered_directory_entries(children).into_iter());
+                    iterator_stack.push(children.iter());
                 } else {
                     component_stack.pop();
                 }
@@ -1847,22 +1681,10 @@ impl Fs {
 
     /// Like [std::fs::read] but for the guest filesystem.
     pub fn read<P: AsRef<GuestPath>>(&self, path: P) -> Result<Vec<u8>, ()> {
-        self.read_shared(path).map(Rc::unwrap_or_clone)
-    }
-
-    /// Borrow the IPA cache's verified bytes for whole-file consumers such as
-    /// the Mach-O loader. Other files get a snapshot for this read.
-    pub fn read_shared<P: AsRef<GuestPath>>(&self, path: P) -> Result<Rc<Vec<u8>>, ()> {
-        match self.open(path.as_ref())? {
-            GuestFile::IpaBundleFile(file) => Ok(file.into_bytes()),
-            // A random device has no end of file to read to.
-            GuestFile::Random(_) => Err(()),
-            mut file => {
-                let mut result = Vec::new();
-                file.read_to_end(&mut result).map_err(|_| ())?;
-                Ok(Rc::new(result))
-            }
-        }
+        let mut file = self.open(path.as_ref())?;
+        let mut result = Vec::new();
+        file.read_to_end(&mut result).map_err(|_| ())?;
+        Ok(result)
     }
 
     /// Like [std::fs::write] but for the guest filesystem.
@@ -1892,7 +1714,6 @@ impl Fs {
                     let host_file = handle_open_err(File::open(host_path), host_path);
                     Ok(GuestFile::from_host_file(host_file))
                 }
-                FileLocation::RandomDevice(minor) => Ok(GuestFile::random(*minor, true, false)),
                 FileLocation::IpaFileRef(file) => Ok(GuestFile::from_ipa_file(file)),
                 FileLocation::ResourceFilePath(name) => {
                     let resource_file = handle_open_err(paths::ResourceFile::open(name), name);
@@ -1963,26 +1784,6 @@ impl Fs {
         };
         to_children.insert(to_name_final, moving_node);
 
-        if !self.modes.is_empty() {
-            let from_key = self.mode_key(from_path);
-            let to_key = self.mode_key(to_path);
-            let prefix = format!("{from_key}/");
-            let mut moved = Vec::new();
-            self.modes.retain(|key, mode| {
-                if let Some(suffix) = key.strip_prefix(&from_key)
-                    .filter(|suffix| suffix.is_empty() || key.starts_with(&prefix))
-                {
-                    moved.push((format!("{to_key}{suffix}"), mode.clone()));
-                    false
-                } else {
-                    key != &to_key
-                }
-            });
-            self.modes.extend(moved);
-            if let Err(error) = self.save_modes() {
-                log!("Could not save guest file modes after rename: {error}");
-            }
-        }
         Ok(())
     }
 
@@ -2000,7 +1801,6 @@ impl Fs {
             create_new,
             truncate,
         } = options;
-        let requested_write = write;
 
         // ИСПРАВЛЕНИЕ: Мягкий перехват вместо вызова panic!.
         // Если запрашивается создание или очистка файла без права записи,
@@ -2030,23 +1830,17 @@ impl Fs {
             OpenIpa,
             /// Open a resource file by name.
             OpenResource(String),
-            OpenRandom(u32),
             /// Open a directory.
             OpenDir,
             /// Reject the request.
             Reject,
-            /// Copy-on-Write: extract IPA content to this host path (`None`
-            /// when already extracted on disk).
-            CowIpa(PathBuf, Option<Vec<u8>>),
+            /// Copy-on-Write: extract IPA content to this host path (content
+            /// may already be on disk if `Vec<u8>` is empty).
+            CowIpa(PathBuf, Vec<u8>),
         }
 
-        // Clone the CoW base path and canonicalize guest path components before
-        // borrowing `self.root` mutably, preventing relative/`..` traversal.
+        // Clone the CoW base path before the mutable borrow of self.root.
         let cow_base_opt: Option<PathBuf> = self.cow_dir.clone();
-        let canonical_components: Vec<String> = resolve_path(path, Some(&self.working_directory))
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
 
         // First borrow scope: inspect existing node, collect all data we need.
         let (existing_new_filename, action): (String, OpenAction) = {
@@ -2076,26 +1870,16 @@ impl Fs {
                             // Copy-on-Write for IPA bundle files.
                             if let FileLocation::IpaFileRef(ipa_ref) = location {
                                 if let Some(cow_base) = cow_base_opt.clone() {
-                                    if canonical_components.is_empty()
-                                        || canonical_components.iter().any(|c| {
-                                            c.is_empty()
-                                                || c == "."
-                                                || c == ".."
-                                                || c.contains('\\')
-                                                || c.contains(':')
-                                        })
-                                    {
-                                        return Err(());
-                                    }
-                                    let host_path = canonical_components
-                                        .iter()
-                                        .fold(cow_base, |acc, c| acc.join(c));
+                                    let guest_str = path.as_str();
+                                    let rel = guest_str.trim_start_matches('/');
+                                    let host_path =
+                                        rel.split('/').fold(cow_base, |acc, c| acc.join(c));
                                     // Read the IPA content now while the borrow is valid.
                                     let content = if !host_path.exists() {
                                         let mut ipa_file = ipa_ref.open();
                                         let mut buf = Vec::new();
                                         match ipa_file.read_to_end(&mut buf) {
-                                            Ok(_) => Some(buf),
+                                            Ok(_) => buf,
                                             Err(e) => {
                                                 log!(
                                                     "CoW: failed to read IPA content for {:?}: {}",
@@ -2106,7 +1890,7 @@ impl Fs {
                                             }
                                         }
                                     } else {
-                                        None // already on disk
+                                        Vec::new() // already on disk
                                     };
                                     OpenAction::CowIpa(host_path, content)
                                 } else {
@@ -2119,7 +1903,6 @@ impl Fs {
                             match location {
                                 FileLocation::Path(p) => OpenAction::OpenPath(p.clone()),
                                 FileLocation::IpaFileRef(_) => OpenAction::OpenIpa,
-                                FileLocation::RandomDevice(minor) => OpenAction::OpenRandom(*minor),
                                 FileLocation::ResourceFilePath(n) => {
                                     OpenAction::OpenResource(n.clone())
                                 }
@@ -2128,11 +1911,10 @@ impl Fs {
                     }
                     FsNode::Directory { .. } => {
                         if write {
-                            // An existing directory must never fall through to
-                            // the create-file path, even with O_CREAT.
-                            return Err(());
+                            OpenAction::Reject
+                        } else {
+                            OpenAction::OpenDir
                         }
-                        OpenAction::OpenDir
                     }
                 }
             } else {
@@ -2147,7 +1929,16 @@ impl Fs {
 
         match action {
             OpenAction::OpenPath(host_path) => {
-                let file = open_backing_file(&host_path, read, write, append, truncate);
+                let file = handle_open_err(
+                    File::options()
+                        .read(read)
+                        .write(write)
+                        .append(append)
+                        .create(false)
+                        .truncate(truncate)
+                        .open(&host_path),
+                    &host_path,
+                );
                 return Ok(GuestFile::File(file));
             }
             OpenAction::OpenIpa => {
@@ -2168,9 +1959,6 @@ impl Fs {
                 let resource_file = handle_open_err(paths::ResourceFile::open(&name), &name);
                 return Ok(GuestFile::from_resource_file(resource_file));
             }
-            OpenAction::OpenRandom(minor) => {
-                return Ok(GuestFile::random(minor, read, requested_write));
-            }
             OpenAction::OpenDir => {
                 return Ok(GuestFile::from_directory());
             }
@@ -2181,7 +1969,7 @@ impl Fs {
             }
             OpenAction::CowIpa(host_path, content) => {
                 // Write the IPA content to the CoW location if needed.
-                if let Some(content) = content {
+                if !content.is_empty() {
                     if let Some(parent) = host_path.parent() {
                         if let Err(e) = std::fs::create_dir_all(parent) {
                             log!(
@@ -2214,7 +2002,16 @@ impl Fs {
                         );
                     }
                 }
-                let file = open_backing_file(&host_path, read, write, append, truncate);
+                let file = handle_open_err(
+                    File::options()
+                        .read(read)
+                        .write(write)
+                        .append(append)
+                        .create(false)
+                        .truncate(truncate)
+                        .open(&host_path),
+                    &host_path,
+                );
                 return Ok(GuestFile::File(file));
             }
         }
@@ -2314,7 +2111,6 @@ impl Fs {
 
                 let host_path = match location {
                     FileLocation::Path(host_path) => host_path,
-                    FileLocation::RandomDevice(_) => return Err(FsError::AccessDenied),
                     FileLocation::IpaFileRef(_) | FileLocation::ResourceFilePath(_) => panic!(),
                 };
                 handle_open_err(std::fs::remove_file(host_path), host_path);
@@ -2349,11 +2145,6 @@ impl Fs {
         }
 
         children.remove(&node_name).unwrap();
-        if self.modes.remove(&self.mode_key(path)).is_some() {
-            if let Err(error) = self.save_modes() {
-                log!("Could not save guest file modes after removal: {error}");
-            }
-        }
         Ok(())
     }
 
@@ -2488,42 +2279,7 @@ mod tests {
             ),
             home_directory: GuestPathBuf::from("/Var/Mobile/Applications/UUID".to_string()),
             cow_dir: None,
-            mode_file: None,
-            modes: BTreeMap::new(),
         }
-    }
-
-    #[test]
-    fn opening_existing_writable_directory_for_creation_is_rejected() {
-        // Darwin open(2): writing a directory fails with EISDIR.
-        // https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html
-        let parent = std::env::temp_dir().join(format!(
-            "touchhle-open-directory-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(parent.join("directory")).unwrap();
-        let mut fs = case_test_fs();
-        fs.root = FsNode::Directory {
-            children: [("directory".to_string(), FsNode::dir())]
-                .into_iter()
-                .collect(),
-            writeable: Some(parent.clone()),
-        };
-        let mut read = GuestOpenOptions::new();
-        read.read();
-        assert!(fs.open_with_options(GuestPath::new("/directory"), read).is_ok());
-        for append in [false, true] {
-            let mut options = GuestOpenOptions::new();
-            options.write().create().truncate();
-            if append {
-                options.append();
-            }
-            assert!(fs
-                .open_with_options(GuestPath::new("/directory"), options)
-                .is_err());
-        }
-        assert!(parent.join("directory").is_dir());
-        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
@@ -2551,101 +2307,5 @@ mod tests {
         assert!(fs
             .resolve_case_insensitive_path(GuestPath::new("Data/not-present"))
             .is_none());
-    }
-
-    #[test]
-    fn enumerators_preserve_catalog_name_order() {
-        let mut fs = case_test_fs();
-        let file = || FsNode::resource_file("unused".to_string());
-        fs.root = FsNode::dir().with_child(
-            "frames",
-            FsNode::dir()
-                .with_child("frame02.png", file())
-                .with_child("frame01.png", file())
-                .with_child("Frame00.png", file())
-                .with_child("\u{e000}", file())
-                .with_child("\u{10000}", file())
-                .with_child(
-                    "nested",
-                    FsNode::dir()
-                        .with_child("z.png", file())
-                        .with_child("a.png", file()),
-                ),
-        );
-        let expected = [
-            "Frame00.png",
-            "frame01.png",
-            "frame02.png",
-            "nested",
-            "\u{10000}",
-            "\u{e000}",
-        ];
-        assert_eq!(
-            fs.enumerate("/frames").unwrap().collect::<Vec<_>>(),
-            expected
-        );
-        let typed: Vec<_> = fs.enumerate_with_types("/frames").unwrap().collect();
-        assert_eq!(
-            typed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-            expected
-        );
-        assert!(matches!(typed[3].1, FsNodeType::Directory));
-        let recursive: Vec<String> = fs
-            .enumerate_recursive("/frames")
-            .unwrap()
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        assert_eq!(
-            recursive,
-            [
-                "Frame00.png",
-                "frame01.png",
-                "frame02.png",
-                "nested",
-                "nested/a.png",
-                "nested/z.png",
-                "\u{10000}",
-                "\u{e000}"
-            ]
-        );
-    }
-
-    #[test]
-    fn resolves_canonical_private_paths_like_iphone_os() {
-        // `/var` is a symlink to `/private/var` on iPhone OS, so both spellings
-        // must resolve to the same file. Unity's `Application.persistentDataPath`
-        // returns the `/private/var/…` form (see issue #426, Cat Simulator 2015).
-        assert_eq!(
-            resolve_path(
-                GuestPath::new("/private/var/mobile/Applications/UUID"),
-                None
-            ),
-            vec!["var", "mobile", "Applications", "UUID"]
-        );
-        assert_eq!(
-            resolve_path(GuestPath::new("/private/etc/hosts"), None),
-            vec!["etc", "hosts"]
-        );
-        // A component that merely starts with "private" must not be rewritten.
-        assert_eq!(
-            resolve_path(GuestPath::new("/privateer/var"), None),
-            vec!["privateer", "var"]
-        );
-
-        let fs = case_test_fs();
-        let via_private: String = fs
-            .resolve_case_insensitive_path(GuestPath::new(
-                "/private/var/mobile/applications/uuid/granny.app/Data/data.unity3d",
-            ))
-            .unwrap()
-            .into();
-        assert_eq!(
-            via_private,
-            "/Var/Mobile/Applications/UUID/Granny.app/Data/data.unity3d"
-        );
-        assert!(fs.exists(GuestPath::new(
-            "/private/Var/Mobile/Applications/UUID/Granny.app/Data/data.unity3d"
-        )));
     }
 }
