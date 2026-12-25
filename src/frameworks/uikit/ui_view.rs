@@ -547,7 +547,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         static ANIM_UI_COMMIT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if ANIM_UI_COMMIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
             let del_name = if block.delegate != nil {
-                let c = msg![env; block.delegate class];
+                let del_obj = block.delegate;
+                let c = msg![env; del_obj class];
                 env.objc.get_class_name(c).to_owned()
             } else {
                 "nil".to_owned()
