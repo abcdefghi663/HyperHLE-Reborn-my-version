@@ -1032,7 +1032,9 @@ fn resolve_sandbox_id(bundle_id: &str, app_bundle: &mut BundleData) -> String {
         .and_then(|bytes| extract_info_plist_version(&bytes));
     if let Some(ref ver) = version {
         if let Some((major, minor)) = parse_major_minor(ver) {
-            let group_id = if major == 2 && minor == 0 {
+            let group_id = if major == 1 && minor <= 12 {
+                Some("com.mobliercorp.OvenBreak_v1_0")
+            } else if major == 2 && minor == 0 {
                 Some("com.mobliercorp.OvenBreak_v2_0")
             } else if major == 2 && (1..=11).contains(&minor) {
                 Some("com.mobliercorp.OvenBreak_v2_1")
