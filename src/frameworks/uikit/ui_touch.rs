@@ -1045,17 +1045,23 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             let diag_hidden: bool = msg![env; view isHidden];
             let diag_alpha: f32 = msg![env; view alpha];
             let diag_uie: bool = msg![env; view isUserInteractionEnabled];
+            let dlx = location_in_window.x;
+            let dly = location_in_window.y;
+            let dfx = diag_frame.origin.x;
+            let dfy = diag_frame.origin.y;
+            let dfw = diag_frame.size.width;
+            let dfh = diag_frame.size.height;
             log!(
                 "[TOUCH-DIAG] loc=({:.1},{:.1}) hit={} ({:?}) win={:?} frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2} multi={}",
-                location_in_window.x,
-                location_in_window.y,
+                dlx,
+                dly,
                 diag_class_name,
                 view,
                 window,
-                diag_frame.origin.x,
-                diag_frame.origin.y,
-                diag_frame.size.width,
-                diag_frame.size.height,
+                dfx,
+                dfy,
+                dfw,
+                dfh,
                 diag_uie,
                 diag_hidden,
                 diag_alpha,
