@@ -14,7 +14,7 @@ use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::NSInteger;
 use crate::mem::SafeRead;
 use crate::objc::{
-    id, impl_HostObject_with_superclass, msg, msg_class, nil, objc_classes, ClassExports,
+    id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes, ClassExports,
     NSZonePtr, SEL,
 };
 
@@ -253,6 +253,16 @@ fn cancel_indicator_timer(env: &mut crate::Environment, this: id) {
     }
 }
 
+fn sync_bounds_to_content_offset(env: &mut crate::Environment, this: id) {
+    let offset = env.objc.borrow::<UIScrollViewHostObject>(this).content_offset;
+    let mut bounds: CGRect = msg![env; this bounds];
+    if bounds.origin.x != offset.x || bounds.origin.y != offset.y {
+        bounds.origin = offset;
+        () = msg![env; this setBounds:bounds];
+        () = msg![env; this setNeedsDisplay];
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -299,6 +309,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setContentOffset:(CGPoint)offset animated:(bool)_animated {
     msg![env; this setContentOffset:offset]
+}
+
+- (())setFrame:(CGRect)frame {
+    () = msg_super![env; this setFrame:frame];
+    sync_bounds_to_content_offset(env, this);
+}
+
+- (())layoutSubviews {
+    () = msg_super![env; this layoutSubviews];
+    sync_bounds_to_content_offset(env, this);
+}
+
+- (())didMoveToSuperview {
+    () = msg_super![env; this didMoveToSuperview];
+    sync_bounds_to_content_offset(env, this);
 }
 
 // MARK: - Content size & inset
