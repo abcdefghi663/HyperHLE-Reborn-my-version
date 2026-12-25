@@ -1736,8 +1736,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer opacity]
 }
 - (())setAlpha:(CGFloat)alpha {
+    let cls = msg![env; this class];
+    let cls_name = env.objc.get_class_name(cls).to_owned();
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    msg![env; layer setOpacity:alpha]
+    () = msg![env; layer setOpacity:alpha];
+    let read_back: CGFloat = msg![env; layer opacity];
+    static ALPHA_DIAG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if ALPHA_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+        if cls_name == "UIView" || cls_name == "CocosTouchForwardingView" || alpha < 0.99 || read_back < 0.99 {
+            log!(
+                "[ALPHA-DIAG] setAlpha {} ({:?}) req={:.3} layer={:?} readback={:.3}",
+                cls_name, this, alpha, layer, read_back
+            );
+        }
+    }
 }
 
 - (CGFloat)contentScaleFactor { env.objc.borrow::<UIViewHostObject>(this).content_scale_factor }
