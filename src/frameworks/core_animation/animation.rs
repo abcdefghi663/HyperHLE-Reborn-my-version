@@ -124,7 +124,15 @@ impl State {
                 as f32)
                 .min(effective_repeat_count);
 
-            let mut progress = current_repeat.fract();
+            let mut progress = if current_repeat >= effective_repeat_count
+                && effective_repeat_count.is_finite()
+                && effective_repeat_count > 0.0
+                && current_repeat.fract() == 0.0
+            {
+                1.0
+            } else {
+                current_repeat.fract()
+            };
 
             let autoreverses: bool = msg![env; animation autoreverses];
             if autoreverses {
@@ -248,7 +256,26 @@ impl State {
                         to_value,
                         by_value,
                     );
-                    presentation.opacity = from_value + by_value * interpolation_amount;
+                    let next_opacity = from_value + by_value * interpolation_amount;
+                    {
+                        use std::sync::atomic::{AtomicUsize, Ordering};
+                        static OP_DIAG: AtomicUsize = AtomicUsize::new(0);
+                        if OP_DIAG.load(Ordering::Relaxed) < 40 {
+                            OP_DIAG.fetch_add(1, Ordering::Relaxed);
+                            log!(
+                                "[ANIM-DIAG] opacity layer={:?} from={:.3} by={:.3} t={:.3} cur_rep={:.3}/{:.3} fill={} -> {:.3}",
+                                layer,
+                                from_value,
+                                by_value,
+                                interpolation_amount,
+                                current_repeat,
+                                effective_repeat_count,
+                                fill_mode,
+                                next_opacity
+                            );
+                        }
+                    }
+                    presentation.opacity = next_opacity;
                 }
                 "position" => {
                     let from_value =
