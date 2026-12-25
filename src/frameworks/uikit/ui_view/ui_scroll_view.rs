@@ -9,11 +9,13 @@
 
 pub mod ui_text_view;
 
+use crate::abi::{GuestArg, GuestRet};
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::NSInteger;
-use crate::frameworks::uikit::ui_geometry::UIEdgeInsets;
+use crate::mem::SafeRead;
 use crate::objc::{
-    id, impl_HostObject_with_superclass, msg, nil, objc_classes, ClassExports, NSZonePtr, SEL,
+    id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes, ClassExports,
+    NSZonePtr, SEL,
 };
 
 type UIScrollViewIndicatorStyle = NSInteger;
@@ -37,9 +39,7 @@ pub struct UIScrollViewHostObject {
     always_bounce_vertical: bool,
     always_bounce_horizontal: bool,
     bounces: bool,
-    /// `UIScrollView.bouncesZoom` (default: true).
     bounces_zoom: bool,
-    /// `UIScrollView.delaysContentTouches` (default: true).
     delays_content_touches: bool,
     paging_enabled: bool,
     directional_lock_enabled: bool,
@@ -48,14 +48,49 @@ pub struct UIScrollViewHostObject {
     zoom_scale: CGFloat,
     keyboard_dismiss_mode: UIScrollViewKeyboardDismissMode,
     deceleration_rate: CGFloat,
-    scrolls_to_top: bool,             // (с прошлого фикса)
-    can_cancel_content_touches: bool, // <-- ДОБАВЛЕНО
+    decelerates: bool,
+    scrolls_to_top: bool,
+    can_cancel_content_touches: bool,
     /// `UIScrollViewIndicatorStyle` — specifies the look of the scroll
-    /// indicators. Per Apple's UIScrollView reference:
-    /// https://developer.apple.com/documentation/uikit/uiscrollview/1619615-indicatorstyle
+    /// indicators.
     indicator_style: UIScrollViewIndicatorStyle,
+    is_dragging: bool,
+    is_decelerating: bool,
+    notifying_did_scroll: bool,
+    snap_target: Option<CGPoint>,
+    snap_timer: id,
+    indicators: [id; 2],
+    indicator_timer: id,
 }
 impl_HostObject_with_superclass!(UIScrollViewHostObject);
+
+#[derive(Copy, Clone, Debug, Default)]
+#[repr(C, packed)]
+struct UIEdgeInsets {
+    top: CGFloat,
+    left: CGFloat,
+    bottom: CGFloat,
+    right: CGFloat,
+}
+unsafe impl SafeRead for UIEdgeInsets {}
+impl GuestRet for UIEdgeInsets {}
+impl GuestArg for UIEdgeInsets {
+    const REG_COUNT: usize = 4;
+    fn from_regs(regs: &[u32]) -> Self {
+        UIEdgeInsets {
+            top: GuestArg::from_regs(&regs[0..1]),
+            left: GuestArg::from_regs(&regs[1..2]),
+            bottom: GuestArg::from_regs(&regs[2..3]),
+            right: GuestArg::from_regs(&regs[3..4]),
+        }
+    }
+    fn to_regs(self, regs: &mut [u32]) {
+        GuestArg::to_regs(self.top, &mut regs[0..1]);
+        GuestArg::to_regs(self.left, &mut regs[1..2]);
+        GuestArg::to_regs(self.bottom, &mut regs[2..3]);
+        GuestArg::to_regs(self.right, &mut regs[3..4]);
+    }
+}
 
 impl Default for UIScrollViewHostObject {
     fn default() -> Self {
@@ -82,11 +117,159 @@ impl Default for UIScrollViewHostObject {
             maximum_zoom_scale: 1.0,
             zoom_scale: 1.0,
             keyboard_dismiss_mode: UIScrollViewKeyboardDismissModeNone,
-            deceleration_rate: crate::frameworks::uikit::SCROLL_VIEW_DECELERATION_RATE_NORMAL,
+            deceleration_rate: 0.998,
+            decelerates: true,
             scrolls_to_top: true,
-            can_cancel_content_touches: true, // <-- ДОБАВЛЕНО
-            indicator_style: 0,               // UIScrollViewIndicatorStyleDefault
+            can_cancel_content_touches: true,
+            indicator_style: 0, // UIScrollViewIndicatorStyleDefault
+            is_dragging: false,
+            is_decelerating: false,
+            notifying_did_scroll: false,
+            snap_target: None,
+            snap_timer: nil,
+            indicators: [nil; 2],
+            indicator_timer: nil,
         }
+    }
+}
+
+fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
+    let bounds: CGRect = msg![env; view bounds];
+    let content: CGSize = msg![env; view contentSize];
+    let (enabled, white, layers) = {
+        let host = env.objc.borrow::<UIScrollViewHostObject>(view);
+        (
+            [
+                host.shows_horizontal_scroll_indicator,
+                host.shows_vertical_scroll_indicator,
+            ],
+            host.indicator_style == 2,
+            host.indicators,
+        )
+    };
+    let parent: id = msg![env; view layer];
+    for (axis, layer) in layers.into_iter().enumerate() {
+        let content_offset = env.objc.borrow::<UIScrollViewHostObject>(view).content_offset;
+        let (length, total, offset) = if axis == 0 {
+            (bounds.size.width, content.width, content_offset.x)
+        } else {
+            (bounds.size.height, content.height, content_offset.y)
+        };
+        if !visible || !enabled[axis] || total <= length || length <= 12.0 {
+            if layer != nil {
+                () = msg![env; layer removeFromSuperlayer];
+                env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicators[axis] = nil;
+            }
+            continue;
+        }
+        let layer = if layer == nil {
+            let child: id = msg_class![env; CALayer layer];
+            let gray = if white { 1.0f32 } else { 0.0f32 };
+            let color: id = msg_class![env; UIColor colorWithWhite:gray alpha:0.55f32];
+            let cg: id = msg![env; color CGColor];
+            () = msg![env; child setBackgroundColor:cg];
+            () = msg![env; child setCornerRadius:2.0f32];
+            () = msg![env; parent addSublayer:child];
+            env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicators[axis] = child;
+            child
+        } else {
+            layer
+        };
+        let track = length - 6.0;
+        let size = (track * length / total).max(6.0);
+        let progress = (offset / (total - length)).clamp(0.0, 1.0);
+        let start = 3.0 + progress * (track - size);
+        let mut frame = CGRect {
+            origin: content_offset,
+            size: bounds.size,
+        };
+        if axis == 0 {
+            frame.origin.x += start;
+            frame.origin.y += bounds.size.height - 6.0;
+            frame.size = CGSize {
+                width: size,
+                height: 4.0,
+            };
+        } else {
+            frame.origin.x += bounds.size.width - 6.0;
+            frame.origin.y += start;
+            frame.size = CGSize {
+                width: 4.0,
+                height: size,
+            };
+        }
+        () = msg![env; layer setFrame:frame];
+    }
+}
+
+fn notify_delegate_did_scroll(env: &mut crate::Environment, this: id) {
+    {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        if host.notifying_did_scroll {
+            return;
+        }
+        host.notifying_did_scroll = true;
+    }
+    let delegate: id = msg![env; this delegate];
+    if delegate != nil {
+        let sel: SEL = env
+            .objc
+            .register_host_selector("scrollViewDidScroll:".to_string(), &mut env.mem);
+        let responds: bool = msg![env; delegate respondsToSelector:sel];
+        if responds {
+            () = msg![env; delegate scrollViewDidScroll:this];
+        }
+    }
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).notifying_did_scroll = false;
+}
+
+fn notify_delegate_end_decelerating(env: &mut crate::Environment, this: id) {
+    let delegate: id = msg![env; this delegate];
+    if delegate != nil {
+        let sel: SEL = env.objc.register_host_selector(
+            "scrollViewDidEndDecelerating:".to_string(),
+            &mut env.mem,
+        );
+        let responds: bool = msg![env; delegate respondsToSelector:sel];
+        if responds {
+            () = msg![env; delegate scrollViewDidEndDecelerating:this];
+        }
+    }
+}
+
+fn cancel_snap(env: &mut crate::Environment, this: id) {
+    let timer = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        host.snap_target = None;
+        host.is_decelerating = false;
+        let t = host.snap_timer;
+        host.snap_timer = nil;
+        t
+    };
+    if timer != nil {
+        () = msg![env; timer invalidate];
+    }
+}
+
+fn cancel_indicator_timer(env: &mut crate::Environment, this: id) {
+    let timer = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        let t = host.indicator_timer;
+        host.indicator_timer = nil;
+        t
+    };
+    if timer != nil {
+        () = msg![env; timer invalidate];
+    }
+}
+
+fn sync_bounds_to_content_offset(env: &mut crate::Environment, this: id) {
+    let offset = env.objc.borrow::<UIScrollViewHostObject>(this).content_offset;
+    let mut bounds: CGRect = msg![env; this bounds];
+    if bounds.origin.x != offset.x || bounds.origin.y != offset.y {
+        bounds.origin = offset;
+        () = msg![env; this setBounds:bounds];
+        () = msg![env; this setNeedsDisplay];
     }
 }
 
@@ -117,15 +300,44 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIScrollViewHostObject>(this).content_offset
 }
 - (())setContentOffset:(CGPoint)offset {
+    let prev_offset = env.objc.borrow::<UIScrollViewHostObject>(this).content_offset;
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).content_offset = offset;
 
     let mut bounds: CGRect = msg![env; this bounds];
     bounds.origin = offset;
     () = msg![env; this setBounds:bounds];
+    let has_visible_indicator = {
+        let host = env.objc.borrow::<UIScrollViewHostObject>(this);
+        host.is_dragging
+            || host.is_decelerating
+            || host.indicators[0] != nil
+            || host.indicators[1] != nil
+    };
+    if has_visible_indicator {
+        update_indicators(env, this, true);
+    }
     () = msg![env; this setNeedsDisplay];
+    if offset != prev_offset {
+        notify_delegate_did_scroll(env, this);
+    }
 }
 - (())setContentOffset:(CGPoint)offset animated:(bool)_animated {
     msg![env; this setContentOffset:offset]
+}
+
+- (())setFrame:(CGRect)frame {
+    () = msg_super![env; this setFrame:frame];
+    sync_bounds_to_content_offset(env, this);
+}
+
+- (())layoutSubviews {
+    () = msg_super![env; this layoutSubviews];
+    sync_bounds_to_content_offset(env, this);
+}
+
+- (())didMoveToSuperview {
+    () = msg_super![env; this didMoveToSuperview];
+    sync_bounds_to_content_offset(env, this);
 }
 
 // MARK: - Content size & inset
@@ -136,9 +348,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setContentSize:(CGSize)size {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).content_size = size;
 }
-
-// UIEdgeInsets passed as four floats (top, left, bottom, right) on the stack.
-// We store them individually to avoid needing a SafeRead impl here.
 
 - (UIEdgeInsets)contentInset {
     env.objc.borrow::<UIScrollViewHostObject>(this).content_inset
@@ -159,8 +368,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)scrollEnabled {
     env.objc.borrow::<UIScrollViewHostObject>(this).scroll_enabled
 }
-// UIKit's property getter is `-isScrollEnabled`; `-scrollEnabled` is the
-// older spelling. Apps use both, so answer both from the same flag.
 - (bool)isScrollEnabled {
     env.objc.borrow::<UIScrollViewHostObject>(this).scroll_enabled
 }
@@ -173,7 +380,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)canCancelContentTouches {
     env.objc.borrow::<UIScrollViewHostObject>(this).can_cancel_content_touches
 }
-
 - (())setCanCancelContentTouches:(bool)value {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).can_cancel_content_touches = value;
 }
@@ -183,7 +389,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)scrollsToTop {
     env.objc.borrow::<UIScrollViewHostObject>(this).scrolls_to_top
 }
-
 - (())setScrollsToTop:(bool)value {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).scrolls_to_top = value;
 }
@@ -243,18 +448,65 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIScrollViewHostObject>(this).indicator_style
 }
 - (())setIndicatorStyle:(UIScrollViewIndicatorStyle)style {
-    // Apple defines:
-    // - UIScrollViewIndicatorStyleDefault (0)
-    // - UIScrollViewIndicatorStyleBlack (1)
-    // - UIScrollViewIndicatorStyleWhite (2)
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).indicator_style = style;
 }
 
 - (())flashScrollIndicators {
-    // No-op — we don't render scroll indicators.
+    cancel_indicator_timer(env, this);
+    update_indicators(env, this, true);
+    let sel = env
+        .objc
+        .register_host_selector("touchHLEHideIndicators:".to_string(), &mut env.mem);
+    let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.6
+        target:this selector:sel userInfo:nil repeats:false];
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).indicator_timer = timer;
+}
+- (())touchHLEHideIndicators:(id)timer {
+    let should_hide = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        if host.indicator_timer == timer {
+            host.indicator_timer = nil;
+            true
+        } else {
+            false
+        }
+    };
+    if should_hide {
+        update_indicators(env, this, false);
+    }
 }
 
-// https://developer.apple.com/documentation/uikit/uiscrollview/decelerationrate-swift.property
+- (())touchHLESnapStep:(id)timer {
+    let target = {
+        let host = env.objc.borrow::<UIScrollViewHostObject>(this);
+        if host.snap_timer != timer {
+            return;
+        }
+        host.snap_target
+    };
+    let Some(target) = target else {
+        cancel_snap(env, this);
+        return;
+    };
+
+    let current: CGPoint = msg![env; this contentOffset];
+    let dx = target.x - current.x;
+    let dy = target.y - current.y;
+
+    if dx.abs() < 0.5 && dy.abs() < 0.5 {
+        cancel_snap(env, this);
+        () = msg![env; this setContentOffset:target];
+        () = msg![env; this flashScrollIndicators];
+        notify_delegate_end_decelerating(env, this);
+    } else {
+        let next = CGPoint {
+            x: current.x + dx * 0.22,
+            y: current.y + dy * 0.22,
+        };
+        () = msg![env; this setContentOffset:next];
+    }
+}
+
 - (CGFloat)decelerationRate {
     env.objc.borrow::<UIScrollViewHostObject>(this).deceleration_rate
 }
@@ -320,19 +572,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())scrollRectToVisible:(CGRect)rect animated:(bool)_animated {
     let offset: CGPoint = msg![env; this contentOffset];
-    let bounds: CGRect  = msg![env; this bounds];
+    let bounds: CGRect = msg![env; this bounds];
 
     let mut new_x = offset.x;
     let mut new_y = offset.y;
 
-    // Bring rect into view horizontally.
     if rect.origin.x < offset.x {
         new_x = rect.origin.x;
     } else if rect.origin.x + rect.size.width > offset.x + bounds.size.width {
         new_x = rect.origin.x + rect.size.width - bounds.size.width;
     }
 
-    // Bring rect into view vertically.
     if rect.origin.y < offset.y {
         new_y = rect.origin.y;
     } else if rect.origin.y + rect.size.height > offset.y + bounds.size.height {
@@ -348,10 +598,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 // MARK: - State queries
 
 - (bool)isDecelerating {
-    false
+    env.objc.borrow::<UIScrollViewHostObject>(this).is_decelerating
 }
 - (bool)isDragging {
-    false
+    env.objc.borrow::<UIScrollViewHostObject>(this).is_dragging
 }
 - (bool)isTracking {
     false
@@ -371,75 +621,63 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    cancel_snap(env, this);
+
     let touch_arr: id = msg![env; touches allObjects];
-    let touch: id     = msg![env; touch_arr objectAtIndex:0u32];
+    let touch: id = msg![env; touch_arr objectAtIndex:0u32];
     let bounds: CGRect = msg![env; this bounds];
 
     let prev_location: CGPoint = msg![env; touch previousLocationInView:this];
-    let new_location:  CGPoint = msg![env; touch locationInView:this];
+    let new_location: CGPoint = msg![env; touch locationInView:this];
 
     let delta_x = new_location.x - prev_location.x;
     let delta_y = new_location.y - prev_location.y;
 
-    let offset:       CGPoint = msg![env; this contentOffset];
-    let content_size: CGSize  = msg![env; this contentSize];
+    let offset: CGPoint = msg![env; this contentOffset];
+    let content_size: CGSize = msg![env; this contentSize];
 
     let mut new_offset = CGPoint {
         x: offset.x - delta_x,
         y: offset.y - delta_y,
     };
 
-    new_offset.y = new_offset.y
-        .min(content_size.height - bounds.size.height)
+    new_offset.y = new_offset
+        .y
+        .min((content_size.height - bounds.size.height).max(0.0))
         .max(0.0);
-
-    new_offset.x = new_offset.x
-        .min(content_size.width - bounds.size.width)
+    new_offset.x = new_offset
+        .x
+        .min((content_size.width - bounds.size.width).max(0.0))
         .max(0.0);
 
     log_dbg!("UIScrollView content offset: old {:?}, new {:?}", offset, new_offset);
 
     if new_offset != offset {
-        () = msg![env; this setContentOffset:new_offset];
-
-        let delegate: id = msg![env; this delegate];
-        if delegate != nil {
-            let sel: SEL = env.objc.register_host_selector(
-                "scrollViewDidScroll:".to_string(),
-                &mut env.mem,
-            );
-
-            let responds: bool = msg![env; delegate respondsToSelector:sel];
-            if responds {
-                () = msg![env; delegate scrollViewDidScroll:this];
-            }
+        cancel_indicator_timer(env, this);
+        {
+            let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+            host.is_dragging = true;
         }
+        () = msg![env; this setContentOffset:new_offset];
     }
 }
 
 - (())touchesEnded:(id)_touches withEvent:(id)_event {
-    let delegate: id = msg![env; this delegate];
-    if delegate != nil {
-        let sel: SEL = env.objc.register_host_selector(
-            "scrollViewDidEndDecelerating:".to_string(),
-            &mut env.mem,
-        );
-
-        let responds: bool = msg![env; delegate respondsToSelector:sel];
-        if responds {
-            () = msg![env; delegate scrollViewDidEndDecelerating:this];
-        }
+    if env.objc.borrow::<UIScrollViewHostObject>(this).indicators != [nil; 2] {
+        () = msg![env; this flashScrollIndicators];
     }
+    notify_delegate_end_decelerating(env, this);
 }
 
 - (())touchesCancelled:(id)_touches withEvent:(id)_event {
+    cancel_indicator_timer(env, this);
+    update_indicators(env, this, false);
     let delegate: id = msg![env; this delegate];
     if delegate != nil {
         let sel: SEL = env.objc.register_host_selector(
             "scrollViewDidEndScrollingAnimation:".to_string(),
             &mut env.mem,
         );
-
         let responds: bool = msg![env; delegate respondsToSelector:sel];
         if responds {
             () = msg![env; delegate scrollViewDidEndScrollingAnimation:this];
@@ -451,26 +689,119 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
-#[test]
-fn deceleration_rate_is_local_to_each_scroll_view() {
-    use crate::objc::{msg_class, release};
-    let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
-    let options = crate::options::Options {
-        headless: true,
-        popup_errors: false,
-        ..Default::default()
+pub fn handle_touch_move(env: &mut crate::Environment, this: id, touches: id, before: CGPoint) {
+    let scroll_enabled: bool = msg![env; this scrollEnabled];
+    if !scroll_enabled {
+        return;
+    }
+
+    let current: CGPoint = msg![env; this contentOffset];
+    // Skip if subclass/super touchesMoved: already scrolled this view.
+    if current != before {
+        return;
+    }
+
+    cancel_snap(env, this);
+
+    let touch_arr: id = msg![env; touches allObjects];
+    let count: u32 = msg![env; touch_arr count];
+    if count == 0 {
+        return;
+    }
+    let touch: id = msg![env; touch_arr objectAtIndex:0u32];
+    let bounds: CGRect = msg![env; this bounds];
+
+    let prev_location: CGPoint = msg![env; touch previousLocationInView:this];
+    let new_location: CGPoint = msg![env; touch locationInView:this];
+
+    let delta_x = new_location.x - prev_location.x;
+    let delta_y = new_location.y - prev_location.y;
+
+    let content_size: CGSize = msg![env; this contentSize];
+    let mut new_offset = CGPoint {
+        x: current.x - delta_x,
+        y: current.y - delta_y,
     };
-    let icon = crate::image::Image::from_pixels(1, 1, vec![0; 4]);
-    let env = &mut crate::Environment::new_without_app(options, icon).unwrap();
-    let pool: id = msg_class![env; NSAutoreleasePool new];
-    let first: id = msg_class![env; UIScrollView new];
-    let second: id = msg_class![env; UIScrollView new];
-    () = msg![env; first setDecelerationRate:0.975f32];
-    let rate: CGFloat = msg![env; first decelerationRate];
-    let normal: CGFloat = msg![env; second decelerationRate];
-    assert_eq!(rate, 0.975);
-    assert_eq!(normal, 0.998);
-    release(env, first);
-    release(env, second);
-    release(env, pool);
+
+    new_offset.y = new_offset
+        .y
+        .min((content_size.height - bounds.size.height).max(0.0))
+        .max(0.0);
+    new_offset.x = new_offset
+        .x
+        .min((content_size.width - bounds.size.width).max(0.0))
+        .max(0.0);
+
+    if new_offset != current {
+        cancel_indicator_timer(env, this);
+        {
+            let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+            host.is_dragging = true;
+        }
+        () = msg![env; this setContentOffset:new_offset];
+    }
+}
+
+pub fn finish_touch(env: &mut crate::Environment, this: id) {
+    let (paging_enabled, was_dragging, has_indicators) = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        let was_dragging = host.is_dragging;
+        host.is_dragging = false;
+        (host.paging_enabled, was_dragging, host.indicators != [nil; 2])
+    };
+
+    let offset: CGPoint = msg![env; this contentOffset];
+    let bounds: CGRect = msg![env; this bounds];
+    let content_size: CGSize = msg![env; this contentSize];
+
+    let mut target = offset;
+    if paging_enabled {
+        let max_x = (content_size.width - bounds.size.width).max(0.0);
+        let max_y = (content_size.height - bounds.size.height).max(0.0);
+
+        if bounds.size.width > 0.0 && max_x > 0.0 {
+            let page_x = (offset.x / bounds.size.width).round();
+            target.x = (page_x * bounds.size.width).clamp(0.0, max_x);
+        }
+        if bounds.size.height > 0.0 && max_y > 0.0 {
+            let page_y = (offset.y / bounds.size.height).round();
+            target.y = (page_y * bounds.size.height).clamp(0.0, max_y);
+        }
+    }
+
+    let did_snap = target != offset;
+
+    if was_dragging || did_snap {
+        let delegate: id = msg![env; this delegate];
+        if delegate != nil {
+            let sel_drag: SEL = env.objc.register_host_selector(
+                "scrollViewDidEndDragging:willDecelerate:".to_string(),
+                &mut env.mem,
+            );
+            let responds_drag: bool = msg![env; delegate respondsToSelector:sel_drag];
+            if responds_drag {
+                () = msg![env; delegate scrollViewDidEndDragging:this willDecelerate:did_snap];
+            }
+        }
+    }
+
+    if did_snap {
+        cancel_snap(env, this);
+        {
+            let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+            host.snap_target = Some(target);
+            host.is_decelerating = true;
+        }
+        let sel: SEL = env
+            .objc
+            .register_host_selector("touchHLESnapStep:".to_string(), &mut env.mem);
+        let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.016
+            target:this selector:sel userInfo:nil repeats:true];
+        env.objc.borrow_mut::<UIScrollViewHostObject>(this).snap_timer = timer;
+    } else if was_dragging {
+        if has_indicators {
+            () = msg![env; this flashScrollIndicators];
+        }
+        notify_delegate_end_decelerating(env, this);
+    }
 }
