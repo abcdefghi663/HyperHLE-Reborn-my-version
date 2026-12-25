@@ -495,6 +495,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         if block.delegate != nil { release(env, block.delegate); }
         if block.animation_id != nil { release(env, block.animation_id); }
     }
+    if env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak") {
+        static ANIM_UI_BEGIN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if ANIM_UI_BEGIN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+            log!("[ANIM-UI-DIAG] beginAnimations id={:?} ctx={:?}", animationID, context);
+        }
+    }
     if animationID != nil { let _: id = msg![env; animationID retain]; }
     env.framework_state.uikit.ui_view.animation_block = AnimationBlockState {
         in_block: true,
@@ -537,6 +543,28 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (())commitAnimations {
     let block = std::mem::take(&mut env.framework_state.uikit.ui_view.animation_block);
     if !block.in_block { return; }
+    if env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak") {
+        static ANIM_UI_COMMIT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if ANIM_UI_COMMIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+            let del_name = if block.delegate != nil {
+                let c = msg![env; block.delegate class];
+                env.objc.get_class_name(c).to_owned()
+            } else {
+                "nil".to_owned()
+            };
+            let sel_name = block.did_stop_selector
+                .map(|s| s.as_str(&env.mem).to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            let dur = block.duration;
+            let del_delay = block.delay;
+            let anim_id = block.animation_id;
+            let del_ptr = block.delegate;
+            log!(
+                "[ANIM-UI-DIAG] commitAnimations id={:?} dur={:.3} delay={:.3} delegate={} ({:?}) didStop={}",
+                anim_id, dur, del_delay, del_name, del_ptr, sel_name
+            );
+        }
+    }
 
     // Fire `setAnimationWillStartSelector:` synchronously. This is good enough
     // for the apps that touchHLE supports; iOS would normally fire it at the
@@ -644,6 +672,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     if delegate == nil {
         return;
     }
+    if env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak") {
+        static ANIM_UI_FIRE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if ANIM_UI_FIRE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+            let del_name = {
+                let c = msg![env; delegate class];
+                env.objc.get_class_name(c).to_owned()
+            };
+            log!(
+                "[ANIM-UI-DIAG] didStopFire delegate={} ({:?}) sel={} id={:?}",
+                del_name, delegate, sel_str, animation_id
+            );
+        }
+    }
     let _: () = msg_send_no_type_checking(env, (delegate, sel, animation_id, finished, context));
 }
 
@@ -718,6 +759,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     // 1. Invoke the animations block synchronously. Animation blocks on
     //    iOS take no arguments and return void, so we just need
     //    `invoke(block_ptr)`.
+    if env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak") {
+        static ANIM_UI_BLK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if ANIM_UI_BLK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 120 {
+            log!(
+                "[ANIM-UI-DIAG] animateWithDuration dur={:.3} delay={:.3} hasAnim={} hasComp={}",
+                duration, delay, !animations.is_null(), !completion.is_null()
+            );
+        }
+    }
     if !animations.is_null() {
         invoke_void_block(env, animations);
     }
