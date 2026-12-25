@@ -454,20 +454,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     let dx = target.x - current.x;
     let dy = target.y - current.y;
 
-    if dx.abs() < 0.75 && dy.abs() < 0.75 {
+    if dx.abs() < 0.5 && dy.abs() < 0.5 {
         cancel_snap(env, this);
         () = msg![env; this setContentOffset:target];
-        update_indicators(env, this, true);
         notify_delegate_did_scroll(env, this);
         () = msg![env; this flashScrollIndicators];
         notify_delegate_end_decelerating(env, this);
     } else {
         let next = CGPoint {
-            x: current.x + dx * 0.32,
-            y: current.y + dy * 0.32,
+            x: current.x + dx * 0.22,
+            y: current.y + dy * 0.22,
         };
         () = msg![env; this setContentOffset:next];
-        update_indicators(env, this, true);
         notify_delegate_did_scroll(env, this);
     }
 }
@@ -624,7 +622,6 @@ pub const CLASSES: ClassExports = objc_classes! {
             host.is_dragging = true;
         }
         () = msg![env; this setContentOffset:new_offset];
-        update_indicators(env, this, true);
         notify_delegate_did_scroll(env, this);
     }
 }
@@ -706,7 +703,6 @@ pub fn handle_touch_move(env: &mut crate::Environment, this: id, touches: id, be
             host.is_dragging = true;
         }
         () = msg![env; this setContentOffset:new_offset];
-        update_indicators(env, this, true);
         notify_delegate_did_scroll(env, this);
     }
 }
