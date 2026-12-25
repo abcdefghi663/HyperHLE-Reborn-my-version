@@ -973,6 +973,175 @@ pub struct Fs {
     mode_file: Option<PathBuf>,
     modes: BTreeMap<String, Rc<Cell<u16>>>,
 }
+
+fn read_be_uint(bytes: &[u8], start: usize, size: usize) -> Option<u64> {
+    if size == 0 || size > 8 || start.checked_add(size)? > bytes.len() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in &bytes[start..start + size] {
+        value = (value << 8) | (b as u64);
+    }
+    Some(value)
+}
+
+fn read_bplist_int(bytes: &[u8], offset: usize) -> Option<(u64, usize)> {
+    let marker = *bytes.get(offset)?;
+    if marker >> 4 != 0x1 {
+        return None;
+    }
+    let size = 1usize.checked_shl((marker & 0x0f) as u32)?;
+    let value = read_be_uint(bytes, offset + 1, size)?;
+    Some((value, offset + 1 + size))
+}
+
+fn read_bplist_string(bytes: &[u8], offset: usize) -> Option<String> {
+    let marker = *bytes.get(offset)?;
+    let kind = marker >> 4;
+    let low = marker & 0x0f;
+    let (count, data_start) = if low == 0x0f {
+        let (c, next) = read_bplist_int(bytes, offset + 1)?;
+        (c as usize, next)
+    } else {
+        (low as usize, offset + 1)
+    };
+    match kind {
+        // ASCII string
+        0x5 => {
+            let end = data_start.checked_add(count)?;
+            let slice = bytes.get(data_start..end)?;
+            Some(String::from_utf8_lossy(slice).into_owned())
+        }
+        // UTF-16BE string
+        0x6 => {
+            let byte_len = count.checked_mul(2)?;
+            let end = data_start.checked_add(byte_len)?;
+            let slice = bytes.get(data_start..end)?;
+            let units: Vec<u16> = slice
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+        _ => None,
+    }
+}
+
+fn extract_info_plist_string_bplist(bytes: &[u8], target_key: &str) -> Option<String> {
+    if bytes.len() < 40 || !bytes.starts_with(b"bplist00") {
+        return None;
+    }
+    let trailer = &bytes[bytes.len() - 32..];
+    let offset_int_size = trailer[6] as usize;
+    let object_ref_size = trailer[7] as usize;
+    let num_objects = read_be_uint(trailer, 8, 8)? as usize;
+    let top_object = read_be_uint(trailer, 16, 8)? as usize;
+    let offset_table_offset = read_be_uint(trailer, 24, 8)? as usize;
+
+    let obj_offset = |idx: usize| -> Option<usize> {
+        if idx >= num_objects {
+            return None;
+        }
+        let table_pos = offset_table_offset.checked_add(idx.checked_mul(offset_int_size)?)?;
+        Some(read_be_uint(bytes, table_pos, offset_int_size)? as usize)
+    };
+
+    let dict_offset = obj_offset(top_object)?;
+    let marker = *bytes.get(dict_offset)?;
+    if marker >> 4 != 0x0d {
+        return None;
+    }
+    let low = marker & 0x0f;
+    let (count, refs_start) = if low == 0x0f {
+        let (c, next) = read_bplist_int(bytes, dict_offset + 1)?;
+        (c as usize, next)
+    } else {
+        (low as usize, dict_offset + 1)
+    };
+    let val_refs_start = refs_start.checked_add(count.checked_mul(object_ref_size)?)?;
+    for i in 0..count {
+        let key_ref_pos = refs_start.checked_add(i.checked_mul(object_ref_size)?)?;
+        let val_ref_pos = val_refs_start.checked_add(i.checked_mul(object_ref_size)?)?;
+        let key_idx = read_be_uint(bytes, key_ref_pos, object_ref_size)? as usize;
+        let val_idx = read_be_uint(bytes, val_ref_pos, object_ref_size)? as usize;
+        let key_off = obj_offset(key_idx)?;
+        if let Some(key) = read_bplist_string(bytes, key_off) {
+            if key == target_key {
+                let val_off = obj_offset(val_idx)?;
+                return read_bplist_string(bytes, val_off);
+            }
+        }
+    }
+    None
+}
+
+fn extract_info_plist_string_xml(bytes: &[u8], target_key: &str) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let needle = format!("<key>{target_key}</key>");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start();
+    let after_open = rest.strip_prefix("<string>")?;
+    let end = after_open.find("</string>")?;
+    Some(after_open[..end].trim().to_string())
+}
+
+fn extract_info_plist_version(bytes: &[u8]) -> Option<String> {
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        let val = if bytes.starts_with(b"bplist00") {
+            extract_info_plist_string_bplist(bytes, key)
+        } else {
+            extract_info_plist_string_xml(bytes, key)
+        };
+        if let Some(v) = val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.trim().parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn resolve_sandbox_id(bundle_id: &str, app_bundle: &mut BundleData) -> String {
+    if bundle_id != "com.mobliercorp.OvenBreak" {
+        return bundle_id.to_string();
+    }
+    let version = app_bundle
+        .read_plist()
+        .ok()
+        .and_then(|bytes| extract_info_plist_version(&bytes));
+    if let Some(ref ver) = version {
+        if let Some((major, minor)) = parse_major_minor(ver) {
+            let group_id = if major == 2 && minor == 0 {
+                Some("com.mobliercorp.OvenBreak_v2_0")
+            } else if major == 2 && (1..=11).contains(&minor) {
+                Some("com.mobliercorp.OvenBreak_v2_1")
+            } else if major == 2 && (12..=22).contains(&minor) {
+                Some("com.mobliercorp.OvenBreak_v2_12")
+            } else {
+                None
+            };
+            if let Some(sandbox_id) = group_id {
+                log!(
+                    "Using versioned sandbox {:?} for {} version {:?}",
+                    sandbox_id,
+                    bundle_id,
+                    ver
+                );
+                return sandbox_id.to_string();
+            }
+        }
+    }
+    bundle_id.to_string()
+}
+
 impl Fs {
     /// Construct a filesystem containing a home directory for the app, its
     /// bundle and documents, and the bundled shared libraries.
@@ -998,11 +1167,13 @@ impl Fs {
     /// directories are required and no sandbox directory will be created on the
     /// host.
     pub fn new(
-        app_bundle: BundleData,
+        mut app_bundle: BundleData,
         bundle_dir_name: String,
         bundle_id: &str,
         read_only_mode: bool,
     ) -> (Fs, GuestPathBuf) {
+        let sandbox_id = resolve_sandbox_id(bundle_id, &mut app_bundle);
+        let bundle_id = sandbox_id.as_str();
         const FAKE_UUID: &str = "00000000-0000-0000-0000-000000000000";
         let home_directory = APPLICATIONS.join(FAKE_UUID);
         let bundle_guest_path = home_directory.join(&bundle_dir_name);
