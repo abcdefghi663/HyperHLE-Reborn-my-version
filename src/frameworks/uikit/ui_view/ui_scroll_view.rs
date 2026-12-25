@@ -147,10 +147,11 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
     };
     let parent: id = msg![env; view layer];
     for (axis, layer) in layers.into_iter().enumerate() {
+        let content_offset = env.objc.borrow::<UIScrollViewHostObject>(view).content_offset;
         let (length, total, offset) = if axis == 0 {
-            (bounds.size.width, content.width, bounds.origin.x)
+            (bounds.size.width, content.width, content_offset.x)
         } else {
-            (bounds.size.height, content.height, bounds.origin.y)
+            (bounds.size.height, content.height, content_offset.y)
         };
         if !visible || !enabled[axis] || total <= length || length <= 12.0 {
             if layer != nil {
@@ -176,7 +177,10 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
         let size = (track * length / total).max(6.0);
         let progress = (offset / (total - length)).clamp(0.0, 1.0);
         let start = 3.0 + progress * (track - size);
-        let mut frame = bounds;
+        let mut frame = CGRect {
+            origin: content_offset,
+            size: bounds.size,
+        };
         if axis == 0 {
             frame.origin.x += start;
             frame.origin.y += bounds.size.height - 6.0;
@@ -237,6 +241,18 @@ fn cancel_snap(env: &mut crate::Environment, this: id) {
     }
 }
 
+fn cancel_indicator_timer(env: &mut crate::Environment, this: id) {
+    let timer = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        let t = host.indicator_timer;
+        host.indicator_timer = nil;
+        t
+    };
+    if timer != nil {
+        () = msg![env; timer invalidate];
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -269,6 +285,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     let mut bounds: CGRect = msg![env; this bounds];
     bounds.origin = offset;
     () = msg![env; this setBounds:bounds];
+    let has_visible_indicator = {
+        let host = env.objc.borrow::<UIScrollViewHostObject>(this);
+        host.is_dragging
+            || host.is_decelerating
+            || host.indicators[0] != nil
+            || host.indicators[1] != nil
+    };
+    if has_visible_indicator {
+        update_indicators(env, this, true);
+    }
     () = msg![env; this setNeedsDisplay];
 }
 - (())setContentOffset:(CGPoint)offset animated:(bool)_animated {
@@ -387,6 +413,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())flashScrollIndicators {
+    cancel_indicator_timer(env, this);
     update_indicators(env, this, true);
     let sel = env
         .objc
@@ -591,10 +618,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("UIScrollView content offset: old {:?}, new {:?}", offset, new_offset);
 
     if new_offset != offset {
+        cancel_indicator_timer(env, this);
         {
             let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
             host.is_dragging = true;
-            host.indicator_timer = nil;
         }
         () = msg![env; this setContentOffset:new_offset];
         update_indicators(env, this, true);
@@ -610,6 +637,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())touchesCancelled:(id)_touches withEvent:(id)_event {
+    cancel_indicator_timer(env, this);
     update_indicators(env, this, false);
     let delegate: id = msg![env; this delegate];
     if delegate != nil {
@@ -672,10 +700,10 @@ pub fn handle_touch_move(env: &mut crate::Environment, this: id, touches: id, be
         .max(0.0);
 
     if new_offset != current {
+        cancel_indicator_timer(env, this);
         {
             let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
             host.is_dragging = true;
-            host.indicator_timer = nil;
         }
         () = msg![env; this setContentOffset:new_offset];
         update_indicators(env, this, true);
