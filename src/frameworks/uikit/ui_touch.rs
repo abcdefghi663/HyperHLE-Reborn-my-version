@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Number of warnings for Move/Up events naming an untracked finger (its Down
 /// never arrived). Proof of lost Downs in "swipes randomly dead" reports.
 static UNTRACKED_TOUCH_WARNS: AtomicUsize = AtomicUsize::new(8);
+static TOUCH_DIAG_REMAINING: AtomicUsize = AtomicUsize::new(150);
 static TOUCH_BEGAN_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_ENDED_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1036,6 +1037,31 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         }
 
         let is_multi_touch_enabled: bool = msg![env; view isMultipleTouchEnabled];
+        if TOUCH_DIAG_REMAINING.load(Ordering::Relaxed) > 0 {
+            TOUCH_DIAG_REMAINING.fetch_sub(1, Ordering::Relaxed);
+            let diag_class: crate::objc::Class = msg![env; view class];
+            let diag_class_name = env.objc.get_class_name(diag_class).to_owned();
+            let diag_frame: CGRect = msg![env; view frame];
+            let diag_hidden: bool = msg![env; view isHidden];
+            let diag_alpha: f32 = msg![env; view alpha];
+            let diag_uie: bool = msg![env; view isUserInteractionEnabled];
+            log!(
+                "[TOUCH-DIAG] loc=({:.1},{:.1}) hit={} ({:?}) win={:?} frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2} multi={}",
+                location_in_window.x,
+                location_in_window.y,
+                diag_class_name,
+                view,
+                window,
+                diag_frame.origin.x,
+                diag_frame.origin.y,
+                diag_frame.size.width,
+                diag_frame.size.height,
+                diag_uie,
+                diag_hidden,
+                diag_alpha,
+                is_multi_touch_enabled,
+            );
+        }
         if !is_multi_touch_enabled
             && !touchhle_cocos_should_allow_multitouch(env, view)
             && (view_touches.contains_key(&view) || views_with_existing_touches.contains(&view))
@@ -1075,6 +1101,10 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
                 // A live second finger on a single-touch view: like real iOS,
                 // keep the tracked touch intact and drop the newcomer.
                 log_dbg!("Second finger on single-touch view; dropping the new touch.");
+                if TOUCH_DIAG_REMAINING.load(Ordering::Relaxed) > 0 {
+                    TOUCH_DIAG_REMAINING.fetch_sub(1, Ordering::Relaxed);
+                    log!("[TOUCH-DIAG] DROP second finger on single-touch view {:?}", view);
+                }
                 let new_finger = env
                     .framework_state
                     .uikit
@@ -1204,7 +1234,6 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         let count: NSUInteger = msg![env; deliver count];
         if count != 0 {
             let scroll_view_class: crate::objc::Class = msg_class![env; UIScrollView class];
-
             let is_scroll_view: bool = msg![env; view isKindOfClass:scroll_view_class];
             let before_offset: Option<CGPoint> = if is_scroll_view {
                 Some(msg![env; view contentOffset])
@@ -1215,7 +1244,6 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             if let Some(before) = before_offset {
                 super::ui_view::ui_scroll_view::handle_touch_move(env, view, deliver, before);
             }
-
             touchhle_send_cocos_touch_aliases_to_chain(env, view, "moved", deliver, event);
         }
         release(env, deliver);
