@@ -434,7 +434,7 @@ fn substitute_classes(
         name.starts_with("AdMob")
         || name.starts_with("AltAds")
         || name.starts_with("Mobclix")
-        || name.starts_with("FB") // Facebook
+        || (name.starts_with("FB") && !matches!(name, "FBPostButton" | "FBFeedObject")) // Facebook (keep OvenBreak's FBPostButton/FBFeedObject)
         || name.starts_with("Flurry")
         || name.starts_with("OpenFeint")
         || name.starts_with("Tapjoy")
@@ -693,7 +693,7 @@ impl ObjC {
             let is_fake = name.starts_with("AdMob")
                 || name.starts_with("AltAds")
                 || name.starts_with("Mobclix")
-                || name.starts_with("FB")
+                || (name.starts_with("FB") && !matches!(name, "FBPostButton" | "FBFeedObject"))
                 || name.starts_with("Flurry")
                 || name.starts_with("OpenFeint")
                 || name.starts_with("Tapjoy")
