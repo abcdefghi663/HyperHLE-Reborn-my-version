@@ -59,10 +59,14 @@ pub struct UIScrollViewHostObject {
     notifying_did_scroll: bool,
     snap_target: Option<CGPoint>,
     snap_timer: id,
+    last_snap_time: Option<std::time::Instant>,
     indicators: [id; 2],
     indicator_frames: [Option<CGRect>; 2],
+    indicator_visible: [bool; 2],
+    indicator_applied_opacity: [f32; 2],
     indicator_timer: id,
     indicator_fade_timer: id,
+    last_fade_time: Option<std::time::Instant>,
     indicator_opacity: f32,
 }
 impl_HostObject_with_superclass!(UIScrollViewHostObject);
@@ -130,10 +134,14 @@ impl Default for UIScrollViewHostObject {
             notifying_did_scroll: false,
             snap_target: None,
             snap_timer: nil,
+            last_snap_time: None,
             indicators: [nil; 2],
             indicator_frames: [None, None],
+            indicator_visible: [false, false],
+            indicator_applied_opacity: [0.0, 0.0],
             indicator_timer: nil,
             indicator_fade_timer: nil,
+            last_fade_time: None,
             indicator_opacity: 1.0,
         }
     }
@@ -142,7 +150,7 @@ impl Default for UIScrollViewHostObject {
 fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
     let bounds: CGRect = msg![env; view bounds];
     let content: CGSize = msg![env; view contentSize];
-    let (enabled, white, layers, prev_frames, opacity) = {
+    let (enabled, white, layers, prev_frames, prev_visible, prev_opacity, opacity) = {
         let host = env.objc.borrow::<UIScrollViewHostObject>(view);
         (
             [
@@ -152,6 +160,8 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
             host.indicator_style == 2,
             host.indicators,
             host.indicator_frames,
+            host.indicator_visible,
+            host.indicator_applied_opacity,
             host.indicator_opacity,
         )
     };
@@ -164,9 +174,12 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
             (bounds.size.height, content.height, content_offset.y)
         };
         if !visible || !enabled[axis] || total <= length || length <= 12.0 {
-            if layer != nil {
+            if layer != nil && (prev_visible[axis] || prev_opacity[axis] != 0.0) {
                 () = msg![env; layer setHidden:true];
                 () = msg![env; layer setOpacity:0.0f32];
+                let host = env.objc.borrow_mut::<UIScrollViewHostObject>(view);
+                host.indicator_visible[axis] = false;
+                host.indicator_applied_opacity[axis] = 0.0;
             }
             continue;
         }
@@ -211,8 +224,14 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
             () = msg![env; layer setFrame:frame];
             env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicator_frames[axis] = Some(frame);
         }
-        () = msg![env; layer setHidden:false];
-        () = msg![env; layer setOpacity:opacity];
+        if is_new || !prev_visible[axis] {
+            () = msg![env; layer setHidden:false];
+            env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicator_visible[axis] = true;
+        }
+        if is_new || (prev_opacity[axis] - opacity).abs() > 0.001 {
+            () = msg![env; layer setOpacity:opacity];
+            env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicator_applied_opacity[axis] = opacity;
+        }
     }
 }
 
@@ -256,6 +275,7 @@ fn cancel_snap(env: &mut crate::Environment, this: id) {
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         host.snap_target = None;
         host.is_decelerating = false;
+        host.last_snap_time = None;
         let t = host.snap_timer;
         host.snap_timer = nil;
         t
@@ -272,6 +292,7 @@ fn cancel_indicator_timer(env: &mut crate::Environment, this: id) {
         host.indicator_timer = nil;
         let f = host.indicator_fade_timer;
         host.indicator_fade_timer = nil;
+        host.last_fade_time = None;
         host.indicator_opacity = 1.0;
         (t, f)
     };
@@ -330,8 +351,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         let host = env.objc.borrow::<UIScrollViewHostObject>(this);
         host.is_dragging
             || host.is_decelerating
-            || host.indicators[0] != nil
-            || host.indicators[1] != nil
+            || host.indicator_timer != nil
+            || host.indicator_fade_timer != nil
     };
     if has_visible_indicator {
         update_indicators(env, this, true);
@@ -497,7 +518,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             .register_host_selector("touchHLEFadeIndicatorsStep:".to_string(), &mut env.mem);
         let fade_timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.016
             target:this selector:sel userInfo:nil repeats:true];
-        env.objc.borrow_mut::<UIScrollViewHostObject>(this).indicator_fade_timer = fade_timer;
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        host.indicator_fade_timer = fade_timer;
+        host.last_fade_time = Some(std::time::Instant::now());
     }
 }
 - (())touchHLEFadeIndicatorsStep:(id)timer {
@@ -506,7 +529,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         if host.indicator_fade_timer != timer {
             return;
         }
-        let op = (host.indicator_opacity - 0.12).max(0.0);
+        let now = std::time::Instant::now();
+        let dt = host
+            .last_fade_time
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.001, 0.05);
+        host.last_fade_time = Some(now);
+        let op = (host.indicator_opacity - dt * 3.0).max(0.0);
         host.indicator_opacity = op;
         op
     };
@@ -515,21 +545,31 @@ pub const CLASSES: ClassExports = objc_classes! {
         update_indicators(env, this, false);
     } else {
         let layers = env.objc.borrow::<UIScrollViewHostObject>(this).indicators;
-        for layer in layers {
+        for (axis, layer) in layers.into_iter().enumerate() {
             if layer != nil {
                 () = msg![env; layer setOpacity:next_opacity];
+                env.objc.borrow_mut::<UIScrollViewHostObject>(this).indicator_applied_opacity[axis] = next_opacity;
             }
         }
     }
 }
 
 - (())touchHLESnapStep:(id)timer {
-    let target = {
-        let host = env.objc.borrow::<UIScrollViewHostObject>(this);
+    let (target, factor) = {
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         if host.snap_timer != timer {
             return;
         }
-        host.snap_target
+        let now = std::time::Instant::now();
+        let dt = host
+            .last_snap_time
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.001, 0.05);
+        host.last_snap_time = Some(now);
+        // Frame-rate-independent exponential smoothing (~0.22 at 60Hz).
+        let factor = 1.0 - (-15.5 * dt).exp();
+        (host.snap_target, factor)
     };
     let Some(target) = target else {
         cancel_snap(env, this);
@@ -547,8 +587,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         notify_delegate_end_decelerating(env, this);
     } else {
         let next = CGPoint {
-            x: current.x + dx * 0.22,
-            y: current.y + dy * 0.22,
+            x: current.x + dx * factor,
+            y: current.y + dy * factor,
         };
         () = msg![env; this setContentOffset:next];
     }
@@ -848,7 +888,9 @@ pub fn finish_touch(env: &mut crate::Environment, this: id) {
             .register_host_selector("touchHLESnapStep:".to_string(), &mut env.mem);
         let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.016
             target:this selector:sel userInfo:nil repeats:true];
-        env.objc.borrow_mut::<UIScrollViewHostObject>(this).snap_timer = timer;
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        host.snap_timer = timer;
+        host.last_snap_time = Some(std::time::Instant::now());
     } else if was_dragging {
         if has_indicators {
             () = msg![env; this flashScrollIndicators];
