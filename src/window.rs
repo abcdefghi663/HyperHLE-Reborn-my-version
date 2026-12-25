@@ -2618,7 +2618,7 @@ impl Window {
         thread_local! {
             static LAST_SWAP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
         }
-        const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_650); // ~57 FPS
+        const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_610); // ~57 FPS
         LAST_SWAP.with(|last| {
             let now = Instant::now();
             if let Some(prev) = last.get() {
