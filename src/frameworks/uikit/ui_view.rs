@@ -26,7 +26,6 @@ pub mod ui_web_view;
 pub mod ui_window;
 
 use super::ui_graphics::{UIGraphicsPopContext, UIGraphicsPushContext};
-use crate::frameworks::core_animation::ca_layer;
 use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
 use crate::frameworks::core_graphics::cg_color::CGColorRef;
 use crate::frameworks::core_graphics::cg_context::{CGContextClearRect, CGContextRef};
@@ -41,54 +40,13 @@ use crate::objc::{
 };
 use crate::Environment;
 
-/// DIAG (TOUCHHLE_TRACE_ROTATION=1): log geometry changes of views backed by
-/// a `CAEAGLLayer`, so we can see how an app sets up its OpenGL view when it
-/// switches orientation or renderer.
-fn rotation_diag_eagl_view(env: &mut Environment, this: id, what: &str) {
-    if !crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
-        return;
-    }
-    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    if layer == nil {
-        return;
-    }
-    let layer_class: Class = msg![env; layer class];
-    if env.objc.get_class_name(layer_class) != "CAEAGLLayer" {
-        return;
-    }
-    let view_class: Class = msg![env; this class];
-    let view_class_name = env.objc.get_class_name(view_class).to_owned();
-    let bounds: CGRect = msg![env; this bounds];
-    let frame: CGRect = msg![env; this frame];
-    let transform: CGAffineTransform = msg![env; this transform];
-    log!(
-        "ROTATION-DIAG [{} {:?} {}] bounds={:?} frame={:?} transform={:?}",
-        view_class_name,
-        this,
-        what,
-        bounds,
-        frame,
-        transform
-    );
-}
-
-/// Selector configuration for a `UIView` class-level animation block.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum SelectorSetting {
-    /// Setter was not called; fall back to UIKit's default selector if the
-    /// delegate implements it.
-    #[default]
-    Unset,
-    /// App explicitly passed `NULL`; do not send any selector.
-    Cleared,
-    /// App explicitly set a selector.
-    Set(SEL),
-}
-
 /// State maintained for UIView's class-level animation block API
-/// (`+beginAnimations:context:` ... `+commitAnimations`). Blocks can be nested
-/// and are managed as a stack on the main thread.
+/// (`+beginAnimations:context:` ... `+commitAnimations`). At most one block
+/// may be open at a time on the main thread; if a new `beginAnimations:` is
+/// received before the previous block was committed, the in-progress state is
+/// discarded.
 pub(super) struct AnimationBlockState {
+    pub(super) in_block: bool,
     pub(super) animation_id: id,
     pub(super) context: MutPtr<()>,
     pub(super) duration: f64,
@@ -97,42 +55,30 @@ pub(super) struct AnimationBlockState {
     /// animation block. We do retain it temporarily here so that we can hold
     /// onto it until the (asynchronous) completion fires.
     pub(super) delegate: id,
-    pub(super) did_stop_selector: SelectorSetting,
-    pub(super) will_start_selector: SelectorSetting,
+    pub(super) did_stop_selector: Option<SEL>,
+    pub(super) will_start_selector: Option<SEL>,
 }
 impl Default for AnimationBlockState {
     fn default() -> AnimationBlockState {
         AnimationBlockState {
+            in_block: false,
             animation_id: nil,
             context: MutPtr::from_bits(0),
             duration: 0.2, // UIKit default
             delay: 0.0,
             delegate: nil,
-            did_stop_selector: SelectorSetting::Unset,
-            will_start_selector: SelectorSetting::Unset,
+            did_stop_selector: None,
+            will_start_selector: None,
         }
     }
 }
 
+#[derive(Default)]
 pub struct State {
+    pub(super) views: Vec<id>,
     pub ui_image_view: ui_image_view::State,
     pub ui_window: ui_window::State,
-    pub(super) animation_blocks: Vec<AnimationBlockState>,
-    pub(super) animations_enabled: bool,
-    layout_pending: bool,
-    pub(super) doodle_jump_popup_dismissed: bool,
-}
-impl Default for State {
-    fn default() -> State {
-        State {
-            ui_image_view: Default::default(),
-            ui_window: Default::default(),
-            animation_blocks: Vec::new(),
-            animations_enabled: true,
-            layout_pending: false,
-            doodle_jump_popup_dismissed: false,
-        }
-    }
+    pub(super) animation_block: AnimationBlockState,
 }
 
 pub(crate) struct UIViewHostObject {
@@ -140,9 +86,6 @@ pub(crate) struct UIViewHostObject {
     pub(crate) subviews: Vec<id>,
     pub(crate) superview: id,
     view_controller: id,
-    needs_layout: bool,
-    laying_out: bool,
-    interface_rotation: Option<crate::window::DeviceOrientation>,
     /// Only used by UIWindow. Strong reference for the iOS 4
     /// rootViewController property.
     root_view_controller: id,
@@ -200,9 +143,6 @@ impl Default for UIViewHostObject {
             subviews: Vec::new(),
             superview: nil,
             view_controller: nil,
-            needs_layout: true,
-            laying_out: false,
-            interface_rotation: None,
             root_view_controller: nil,
             tag: 0,
             content_mode: 0,      // UIViewContentModeScaleToFill
@@ -236,10 +176,6 @@ impl Default for UIViewHostObject {
 pub fn set_view_controller(env: &mut Environment, view: id, controller: id) {
     let host_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     host_obj.view_controller = controller;
-}
-
-pub(crate) fn view_controller(env: &Environment, view: id) -> id {
-    env.objc.borrow::<UIViewHostObject>(view).view_controller
 }
 
 /// Distribute a change of the superview's size along one axis over the
@@ -332,56 +268,8 @@ fn resize_subviews_with_old_size(env: &mut Environment, view: id, old_size: CGSi
             bounds.size
         };
         if new_subview_size != old_subview_size {
-            layout_if_needed(env, subview);
+            () = msg![env; subview layoutSubviews];
         }
-    }
-}
-
-fn set_needs_layout(env: &mut Environment, view: id) {
-    env.objc.borrow_mut::<UIViewHostObject>(view).needs_layout = true;
-    env.framework_state.uikit.ui_view.layout_pending = true;
-}
-
-/// Run a layout pass even if the view's size has not changed since init.
-/// https://developer.apple.com/documentation/uikit/uiview/layoutifneeded()
-fn layout_if_needed(env: &mut Environment, view: id) {
-    let host = env.objc.borrow_mut::<UIViewHostObject>(view);
-    if host.laying_out {
-        return;
-    }
-    host.laying_out = true;
-    if std::mem::take(&mut host.needs_layout) {
-        let controller = host.view_controller;
-        retain(env, controller);
-        () = msg![env; controller viewWillLayoutSubviews];
-        () = msg![env; view layoutSubviews];
-        () = msg![env; controller viewDidLayoutSubviews];
-        release(env, controller);
-    }
-    let subviews = env.objc.borrow::<UIViewHostObject>(view).subviews.clone();
-    for &child in &subviews {
-        retain(env, child);
-    }
-    for child in subviews {
-        if env.objc.borrow::<UIViewHostObject>(child).superview == view {
-            layout_if_needed(env, child);
-        }
-        release(env, child);
-    }
-    env.objc.borrow_mut::<UIViewHostObject>(view).laying_out = false;
-}
-
-pub(crate) fn layout_windows_if_needed(env: &mut Environment) {
-    if env.current_thread != 0 || !std::mem::take(&mut env.framework_state.uikit.ui_view.layout_pending) {
-        return;
-    }
-    let windows = env.framework_state.uikit.ui_view.ui_window.windows.clone();
-    for &window in &windows {
-        retain(env, window);
-    }
-    for window in windows {
-        layout_if_needed(env, window);
-        release(env, window);
     }
 }
 
@@ -398,24 +286,38 @@ fn init_common(env: &mut Environment, this: id) -> id {
     let layer: id = msg![env; layer_class layer];
     () = msg![env; layer setDelegate:this];
     () = msg![env; layer setOpaque:true];
-    // OpenGL ES views opt in to Retina drawing by setting contentScaleFactor.
-    // https://developer.apple.com/library/archive/documentation/2DDrawing/Conceptual/DrawingPrintingiOS/SupportingHiResScreensInViews/SupportingHiResScreensInViews.html
-    let scale: CGFloat = if env.bins.first().is_some_and(|app| app.linked_before_ios_4) {
-        1.0
-    } else {
+    // A view's backing layer inherits the view's contentScaleFactor, which
+    // defaults to the main screen's scale (1.0 on non-retina devices, 2.0 on
+    // retina ones). EAGL derives the renderbuffer size from the layer's
+    // bounds * contentsScale, so without this retina-aware apps would
+    // allocate a half-size framebuffer and render zoomed / cropped.
+    let screen_scale: crate::frameworks::core_graphics::CGFloat = {
         let screen: id = msg_class![env; UIScreen mainScreen];
         msg![env; screen scale]
     };
     env.objc
         .borrow_mut::<UIViewHostObject>(this)
-        .content_scale_factor = scale;
+        .content_scale_factor = screen_scale;
     env.objc
         .borrow_mut::<crate::frameworks::core_animation::ca_layer::CALayerHostObject>(layer)
-        .contents_scale = scale;
+        .contents_scale = screen_scale;
     crate::frameworks::core_animation::ca_layer::set_use_implicit_animations(env, layer, false);
 
     // A view's backing layer is not retained by the view.
     env.objc.borrow_mut::<UIViewHostObject>(this).layer = layer;
+    env.framework_state.uikit.ui_view.views.push(this);
+
+    // Schedule the first draw without an explicit setNeedsDisplay for
+    // subclasses that override drawing callbacks.
+    let this_class = ObjC::read_isa(this, &env.mem);
+    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
+    if ["drawRect:", "drawLayer:inContext:", "displayLayer:"]
+        .into_iter()
+        .filter_map(|name| env.objc.lookup_selector(name))
+        .any(|sel| env.objc.class_overrides_method_of_superclass(this_class, sel, ui_view_class))
+    {
+        () = msg![env; layer setNeedsDisplay];
+    }
 
     this
 }
@@ -555,12 +457,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 (env, this, _cmd);
 @implementation UIView: UIResponder
 
-
-
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::<UIViewHostObject>::default();
     let view = env.objc.alloc_object(this, host_object, &mut env.mem);
-    crate::frameworks::foundation::ns_object::invoke_cxx_constructors(env, view)
+    crate::frameworks::foundation::ns_object::invoke_cxx_constructors(env, view);
+    view
 }
 
 + (Class)layerClass {
@@ -581,106 +482,67 @@ pub const CLASSES: ClassExports = objc_classes! {
 // fires the callback after `delay + duration` seconds.
 
 + (())beginAnimations:(id)animationID context:(MutPtr<()>)context {
-    if animationID != nil {
-        let _: id = msg![env; animationID retain];
+    let block = std::mem::take(&mut env.framework_state.uikit.ui_view.animation_block);
+    // If a previous block was opened but never committed, drop it. This
+    // matches what apps typically expect: starting a new block resets state.
+    if block.in_block {
+        log_dbg!(
+            "Warning: nested/uncommitted UIView animation block discarded \
+             (animationID={:?}, delegate={:?})",
+            block.animation_id,
+            block.delegate
+        );
+        if block.delegate != nil { release(env, block.delegate); }
+        if block.animation_id != nil { release(env, block.animation_id); }
     }
-    env.framework_state
-        .uikit
-        .ui_view
-        .animation_blocks
-        .push(AnimationBlockState {
-            animation_id: animationID,
-            context,
-            ..Default::default()
-        });
+    if animationID != nil { let _: id = msg![env; animationID retain]; }
+    env.framework_state.uikit.ui_view.animation_block = AnimationBlockState {
+        in_block: true,
+        animation_id: animationID,
+        context,
+        ..Default::default()
+    };
 }
 
 + (())setAnimationDuration:(f64)duration {
-    if let Some(block) = env.framework_state.uikit.ui_view.animation_blocks.last_mut() {
-        block.duration = duration.max(0.0);
-    }
+    let block = &mut env.framework_state.uikit.ui_view.animation_block;
+    if block.in_block { block.duration = duration.max(0.0); }
 }
 
-+ (())setAnimationDelay:(f64)delay {
-    if let Some(block) = env.framework_state.uikit.ui_view.animation_blocks.last_mut() {
-        block.delay = delay.max(0.0);
-    }
++ (())setAnimationDelay:(f32)delay {
+    let block = &mut env.framework_state.uikit.ui_view.animation_block;
+    if block.in_block { block.delay = (delay as f64).max(0.0); }
 }
 
 + (())setAnimationDelegate:(id)delegate {
-    let Some(prev) = env
-        .framework_state
-        .uikit
-        .ui_view
-        .animation_blocks
-        .last()
-        .map(|block| block.delegate)
-    else {
-        return;
-    };
-    if delegate != nil {
-        let _: id = msg![env; delegate retain];
-    }
-    if let Some(block) = env.framework_state.uikit.ui_view.animation_blocks.last_mut() {
-        block.delegate = delegate;
-    }
-    if prev != nil {
-        release(env, prev);
-    }
+    if !env.framework_state.uikit.ui_view.animation_block.in_block { return; }
+    let prev = env.framework_state.uikit.ui_view.animation_block.delegate;
+    if delegate != nil { let _: id = msg![env; delegate retain]; }
+    env.framework_state.uikit.ui_view.animation_block.delegate = delegate;
+    if prev != nil { release(env, prev); }
 }
 
 + (())setAnimationDidStopSelector:(SEL)selector {
-    if let Some(block) = env.framework_state.uikit.ui_view.animation_blocks.last_mut() {
-        block.did_stop_selector = if selector.is_null() {
-            SelectorSetting::Cleared
-        } else {
-            SelectorSetting::Set(selector)
-        };
-    }
+    let block = &mut env.framework_state.uikit.ui_view.animation_block;
+    if !block.in_block { return; }
+    block.did_stop_selector = if selector.is_null() { None } else { Some(selector) };
 }
 
 + (())setAnimationWillStartSelector:(SEL)selector {
-    if let Some(block) = env.framework_state.uikit.ui_view.animation_blocks.last_mut() {
-        block.will_start_selector = if selector.is_null() {
-            SelectorSetting::Cleared
-        } else {
-            SelectorSetting::Set(selector)
-        };
-    }
+    let block = &mut env.framework_state.uikit.ui_view.animation_block;
+    if !block.in_block { return; }
+    block.will_start_selector = if selector.is_null() { None } else { Some(selector) };
 }
 
 + (())commitAnimations {
-    let Some(block) = env.framework_state.uikit.ui_view.animation_blocks.pop() else {
-        return;
-    };
+    let block = std::mem::take(&mut env.framework_state.uikit.ui_view.animation_block);
+    if !block.in_block { return; }
 
-    // Per UIKit docs, if a delegate is set without calling
-    // `setAnimationWillStartSelector:` or `setAnimationDidStopSelector:`,
-    // UIKit defaults to `animationWillStart:context:` and
-    // `animationDidStop:finished:context:` when the delegate responds to them.
-    let will_start_selector = match block.will_start_selector {
-        SelectorSetting::Set(sel) => Some(sel),
-        SelectorSetting::Cleared => None,
-        SelectorSetting::Unset => {
-            if block.delegate != nil
-                && env.objc.object_has_method_named(
-                    &env.mem,
-                    block.delegate,
-                    "animationWillStart:context:",
-                )
-            {
-                env.objc.lookup_selector("animationWillStart:context:")
-            } else {
-                None
-            }
-        }
-    };
-
-    // Fire the will-start selector synchronously. This is good enough for the
-    // apps that touchHLE supports; iOS would normally fire it at the start of
-    // the next display frame.
+    // Fire `setAnimationWillStartSelector:` synchronously. This is good enough
+    // for the apps that touchHLE supports; iOS would normally fire it at the
+    // start of the next display frame.
     if block.delegate != nil {
-        if let Some(sel) = will_start_selector {
+        if let Some(sel) = block.will_start_selector {
             let _: () = msg_send_no_type_checking(
                 env,
                 (block.delegate, sel, block.animation_id, block.context),
@@ -688,43 +550,18 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
-    let did_stop_selector = match block.did_stop_selector {
-        SelectorSetting::Set(sel) => Some(sel),
-        SelectorSetting::Cleared => None,
-        SelectorSetting::Unset => {
-            if block.delegate != nil
-                && env.objc.object_has_method_named(
-                    &env.mem,
-                    block.delegate,
-                    "animationDidStop:finished:context:",
-                )
-            {
-                env.objc
-                    .lookup_selector("animationDidStop:finished:context:")
-            } else {
-                None
-            }
-        }
-    };
+    // Schedule the `setAnimationDidStopSelector:` callback. Even when the
+    // delegate is nil we still need to release the retained animation_id, so
+    // the early-return paths below take care of that.
+    let total_delay = (block.delay + block.duration).max(0.0);
 
-    // Schedule the did-stop callback. Even when no callback is needed we still
-    // release any retained `delegate` / `animation_id`.
-    let total_delay = if env.framework_state.uikit.ui_view.animations_enabled {
-        (block.delay + block.duration).max(0.0)
-    } else {
-        0.0
-    };
-
-    let Some(did_stop_selector) = did_stop_selector.filter(|_| block.delegate != nil) else {
-        if block.delegate != nil {
-            release(env, block.delegate);
-        }
-        if block.animation_id != nil {
-            release(env, block.animation_id);
-        }
+    if block.delegate == nil || block.did_stop_selector.is_none() {
+        if block.delegate != nil { release(env, block.delegate); }
+        if block.animation_id != nil { release(env, block.animation_id); }
         return;
-    };
+    }
 
+    let did_stop_selector = block.did_stop_selector.unwrap();
     let sel_name = did_stop_selector.as_str(&env.mem).to_string();
     let sel_str: id = from_rust_string(env, sel_name);
 
@@ -756,9 +593,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         ],
     );
 
-    let fire_sel = env
-        .objc
-        .lookup_selector_or_register("_touchHLE_animationDidStopFireMethod:", &mut env.mem);
+    let fire_sel = env.objc.lookup_selector("_touchHLE_animationDidStopFireMethod:")
+        .expect("UIView _touchHLE_animationDidStopFireMethod: not registered");
     let ui_view_class: Class = env.objc.get_known_class("UIView", &mut env.mem);
     let _: id = msg_class![env;
         NSTimer scheduledTimerWithTimeInterval:total_delay
@@ -768,14 +604,10 @@ pub const CLASSES: ClassExports = objc_classes! {
                                       repeats:false
     ];
 
-    // NSTimer retains `dict`, and `dict` retains `sel_str`, `delegate`, and
-    // `animation_id`, so release our temporary references.
-    release(env, dict);
-    release(env, sel_str);
+    // The dictionary retains `delegate` and `animation_id`, so release the
+    // retains we held in our state struct.
     release(env, block.delegate);
-    if block.animation_id != nil {
-        release(env, block.animation_id);
-    }
+    if block.animation_id != nil { release(env, block.animation_id); }
 }
 
 + (())_touchHLE_animationDidStopFireMethod:(id)which_timer {
@@ -807,8 +639,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let context_bits: u32 = msg![env; context_num unsignedIntValue];
     let context: MutPtr<()> = MutPtr::from_bits(context_bits);
-    // Per UIView docs, `finished` in `animationDidStop:finished:context:` is
-    // `NSNumber *` wrapping a BOOL, not a raw `BOOL`.
     let finished: id = msg_class![env; NSNumber numberWithBool:true];
 
     if delegate == nil {
@@ -825,15 +655,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (())setAnimationBeginsFromCurrentState:(bool)_from { }
 + (())setAnimationRepeatAutoreverses:(bool)_autoreverses { }
 + (())setAnimationRepeatCount:(f32)_count { }
-+ (())setAnimationsEnabled:(bool)enabled {
-    env.framework_state.uikit.ui_view.animations_enabled = enabled;
-}
++ (())setAnimationsEnabled:(f32)_enabled { }
 + (())setAnimationTransition:(NSInteger)_transition forView:(id)_view cache:(bool)_cache { }
 + (())setAnimationStartDate:(id)_date { }
 + (())setAnimationPosition:(CGPoint)_position { }
-+ (bool)areAnimationsEnabled {
-    env.framework_state.uikit.ui_view.animations_enabled
-}
++ (bool)areAnimationsEnabled { true }
 
 // MARK: - Block-based animation API (iOS 4+)
 //
@@ -901,11 +727,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if completion.is_null() {
         return;
     }
-    let total_delay = if env.framework_state.uikit.ui_view.animations_enabled {
-        (delay + duration).max(0.0)
-    } else {
-        0.0
-    };
+    let total_delay = (delay + duration).max(0.0);
     let completion = crate::libc::blocks::_Block_copy(env, completion.cast_void().cast_const());
 
     // Pack the block pointer into an NSNumber so it survives userInfo.
@@ -917,7 +739,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let fire_sel = env
         .objc
-        .lookup_selector_or_register("_touchHLE_blockAnimationDidFinish:", &mut env.mem);
+        .lookup_selector("_touchHLE_blockAnimationDidFinish:")
+        .expect("UIView _touchHLE_blockAnimationDidFinish: not registered");
     let ui_view_class: Class = env.objc.get_known_class("UIView", &mut env.mem);
     let _: id = msg_class![env;
         NSTimer scheduledTimerWithTimeInterval:total_delay
@@ -926,7 +749,6 @@ pub const CLASSES: ClassExports = objc_classes! {
                                      userInfo:dict
                                       repeats:false
     ];
-    release(env, dict);
 }
 
 + (())_touchHLE_blockAnimationDidFinish:(id)which_timer {
@@ -1047,9 +869,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     let key_bg = get_static_str(env, "UIBackgroundColor");
     let bg_color: id = if msg![env; coder containsValueForKey:key_bg] { msg![env; coder decodeObjectForKey:key_bg] } else { nil };
 
-    // Interface Builder archives the Alpha and "Clip Subviews" attributes
-    // only when they differ from the defaults (1.0 and NO). A view with
-    // UIAlpha 0 is invisible until the app fades it in.
     let key_alpha = get_static_str(env, "UIAlpha");
     let alpha: CGFloat = if msg![env; coder containsValueForKey:key_alpha] { msg![env; coder decodeFloatForKey:key_alpha] } else { 1.0 };
 
@@ -1169,30 +988,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setTag:(NSInteger)tag { env.objc.borrow_mut::<UIViewHostObject>(this).tag = tag; }
 
 - (NSInteger)contentMode { env.objc.borrow::<UIViewHostObject>(this).content_mode }
-// A view's contentMode positions its layer's contents, the way UIKit sets the
-// layer's contentsGravity. Gravity names follow a Y-up axis, so the top of a
-// view is the layer's kCAGravityBottom edge.
-// https://developer.apple.com/documentation/uikit/uiview/1622619-contentmode
-// https://developer.apple.com/documentation/quartzcore/calayer/1410933-contentsgravity
 - (())setContentMode:(NSInteger)content_mode {
     env.objc.borrow_mut::<UIViewHostObject>(this).content_mode = content_mode;
     let gravity = match content_mode {
-        1 => ca_layer::kCAGravityResizeAspect,      // ScaleAspectFit
-        2 => ca_layer::kCAGravityResizeAspectFill,  // ScaleAspectFill
-        4 => ca_layer::kCAGravityCenter,            // Center
-        5 => ca_layer::kCAGravityBottom,            // Top
-        6 => ca_layer::kCAGravityTop,               // Bottom
-        7 => ca_layer::kCAGravityLeft,              // Left
-        8 => ca_layer::kCAGravityRight,             // Right
-        9 => ca_layer::kCAGravityBottomLeft,        // TopLeft
-        10 => ca_layer::kCAGravityBottomRight,      // TopRight
-        11 => ca_layer::kCAGravityTopLeft,          // BottomLeft
-        12 => ca_layer::kCAGravityTopRight,         // BottomRight
-        _ => ca_layer::kCAGravityResize,            // ScaleToFill, Redraw
+        1 => "resizeAspect",      // ScaleAspectFit
+        2 => "resizeAspectFill",  // ScaleAspectFill
+        4 => "center",            // Center
+        5 => "bottom",            // Top
+        6 => "top",               // Bottom
+        7 => "left",              // Left
+        8 => "right",             // Right
+        9 => "bottomLeft",        // TopLeft
+        10 => "bottomRight",      // TopRight
+        11 => "topLeft",          // BottomLeft
+        12 => "topRight",         // BottomRight
+        _ => "resize",            // ScaleToFill, Redraw
     };
-    let gravity = get_static_str(env, gravity);
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    () = msg![env; layer setContentsGravity:gravity];
+    if let Some(sel) = env.objc.lookup_selector("setContentsGravity:") {
+        let responds: bool = msg![env; layer respondsToSelector:sel];
+        if responds {
+            let gravity = get_static_str(env, gravity);
+            () = msg![env; layer setContentsGravity:gravity];
+        }
+    }
 }
 
 - (NSUInteger)autoresizingMask { env.objc.borrow::<UIViewHostObject>(this).autoresizing_mask }
@@ -1347,15 +1166,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setTranslatesAutoresizingMaskIntoConstraints:(bool)_translates { }
 - (bool)translatesAutoresizingMaskIntoConstraints { true }
-- (())setNeedsLayout { set_needs_layout(env, this); }
-// Apple's
-// <https://developer.apple.com/documentation/uikit/uiview/1622450-setneedsupdateconstraints>:
-// "Sets whether the view needs to update its constraints." Auto Layout is not
-// emulated, so marking the view dirty and the follow-up passes are no-ops;
-// implementing them keeps subclasses that drive them from warning.
-- (())setNeedsUpdateConstraints { }
-- (())updateConstraintsIfNeeded { }
-- (())updateConstraints { }
+- (())setNeedsLayout { }
 - (())addConstraint:(id)_constraint { }
 - (())addConstraints:(id)_constraints { }
 - (())removeConstraint:(id)_constraint { }
@@ -1397,7 +1208,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())layoutSubviews {
-    rotation_diag_eagl_view(env, this, "layoutSubviews");
     // Apple docs: "The default implementation uses any constraints you have
     // set to determine the size and position of any subviews." For legacy
     // autoresizing mask-based layout (iOS ≤ 5 era), the default implementation
@@ -1518,10 +1328,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 // Per Apple docs: "Use this method to force the view to update its layout
 // immediately. [...] This method acts on the root view of the receiver's
 // subtree, laying out the entire subtree starting from that root."
+// In our simplified implementation, we just call layoutSubviews.
 - (())layoutIfNeeded {
-    retain(env, this);
-    layout_if_needed(env, this);
-    release(env, this);
+    () = msg![env; this layoutSubviews];
 }
 
 // MARK: - Gesture recognizers
@@ -1646,32 +1455,35 @@ pub const CLASSES: ClassExports = objc_classes! {
     // run loop so the game proceeds to its real (fully rendered) menu.
     if env.bundle.bundle_identifier() == "com.yourcompany.DoodleJump" {
         let view_class: Class = msg![env; view class];
-        if env.objc.get_class_name(view_class) == "ImagePopUpView"
-            && !env.framework_state.uikit.ui_view.doodle_jump_popup_dismissed
-        {
-            env.framework_state.uikit.ui_view.doodle_jump_popup_dismissed = true;
-            let app: id = msg_class![env; UIApplication sharedApplication];
-            let delegate: id = msg![env; app delegate];
-            if delegate != nil
-                && env.objc.object_has_method_named(
-                    &env.mem,
-                    delegate,
-                    "continueInitializationAfterPopups",
-                )
-            {
-                if let Some(cont) = env.objc.lookup_selector("continueInitializationAfterPopups") {
-                    log!(
-                        "Doodle Jump: auto-dismissing offline cross-promo popup and \
-                         continuing initialization"
-                    );
-                    if let Some(remove) = env.objc.lookup_selector("removeFromSuperview") {
-                        () = msg![env; view performSelector:remove
-                                                   withObject:nil
-                                                    afterDelay:2.5f64];
+        if env.objc.get_class_name(view_class) == "ImagePopUpView" {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static DISMISSED: AtomicBool = AtomicBool::new(false);
+            if !DISMISSED.swap(true, Ordering::Relaxed) {
+                let app: id = msg_class![env; UIApplication sharedApplication];
+                let delegate: id = msg![env; app delegate];
+                if delegate != nil
+                    && env.objc.object_has_method_named(
+                        &env.mem,
+                        delegate,
+                        "continueInitializationAfterPopups",
+                    )
+                {
+                    if let Some(cont) =
+                        env.objc.lookup_selector("continueInitializationAfterPopups")
+                    {
+                        log!(
+                            "Doodle Jump: auto-dismissing offline cross-promo popup and \
+                             continuing initialization"
+                        );
+                        if let Some(remove) = env.objc.lookup_selector("removeFromSuperview") {
+                            () = msg![env; view performSelector:remove
+                                                       withObject:nil
+                                                        afterDelay:2.5f64];
+                        }
+                        () = msg![env; delegate performSelector:cont
+                                                       withObject:nil
+                                                        afterDelay:2.6f64];
                     }
-                    () = msg![env; delegate performSelector:cont
-                                                   withObject:nil
-                                                    afterDelay:2.6f64];
                 }
             }
         }
@@ -1689,8 +1501,6 @@ pub const CLASSES: ClassExports = objc_classes! {
         this_obj.subviews.push(view);
         let this_layer = this_obj.layer;
         () = msg![env; this_layer addSublayer:subview_layer];
-        set_needs_layout(env, this);
-        set_needs_layout(env, view);
     }
 }
 
@@ -1833,23 +1643,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     if let Some(idx) = subviews.iter().position(|&subview| subview == this) {
         let subview = subviews.remove(idx);
         assert!(subview == this);
-        set_needs_layout(env, superview);
         release(env, this);
     }
 }
 
 - (())dealloc {
-    let superview = env.objc.borrow::<UIViewHostObject>(this).superview;
-    if superview != nil {
-        log!("Warning: {:?} was deallocated while in superview {:?}", this, superview);
-        {
-            let siblings = &mut env.objc.borrow_mut::<UIViewHostObject>(superview).subviews;
-            siblings.retain(|&sibling| sibling != this);
-        }
-        let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-        () = msg![env; layer removeFromSuperlayer];
-    }
-
     let UIViewHostObject {
         layer, subviews, gesture_recognizers,
         accessibility_label, accessibility_hint, accessibility_value,
@@ -1876,6 +1674,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, accessibility_identifier);
     release(env, accessibility_language);
 
+    let state = &mut env.framework_state.uikit.ui_view.views;
+    if let Some(pos) = state.iter().position(|&v| v == this) {
+        state.swap_remove(pos);
+    }
+
     env.objc.dealloc_object(this, &mut env.mem);
 }
 
@@ -1895,7 +1698,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host = env.objc.borrow_mut::<UIViewHostObject>(this);
     host.clips_to_bounds = clips;
     let layer = host.layer;
-    () = msg![env; layer setMasksToBounds:clips];
+    if let Some(sel) = env.objc.lookup_selector("setMasksToBounds:") {
+        let responds: bool = msg![env; layer respondsToSelector:sel];
+        if responds {
+            () = msg![env; layer setMasksToBounds:clips];
+        }
+    }
 }
 
 - (())setStyle:(u32)_style { }
@@ -1928,8 +1736,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer opacity]
 }
 - (())setAlpha:(CGFloat)alpha {
+    let effective_alpha = if alpha < 0.01
+        && env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak")
+    {
+        let cls = msg![env; this class];
+        if env.objc.get_class_name(cls) == "CocosTouchForwardingView" {
+            1.0
+        } else {
+            alpha
+        }
+    } else {
+        alpha
+    };
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    msg![env; layer setOpacity:alpha]
+    msg![env; layer setOpacity:effective_alpha]
 }
 
 - (CGFloat)contentScaleFactor { env.objc.borrow::<UIViewHostObject>(this).content_scale_factor }
@@ -1982,8 +1802,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     let this_class = ObjC::read_isa(this, &env.mem);
     let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
 
-    let draw_layer_sel = env.objc.lookup_selector_or_register("drawLayer:inContext:", &mut env.mem);
-    let draw_rect_sel = env.objc.lookup_selector_or_register("drawRect:", &mut env.mem);
+    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
+    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
 
     if env.objc.class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class) ||
        env.objc.class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class) {
@@ -2008,8 +1828,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     let this_class = ObjC::read_isa(this, &env.mem);
     let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
 
-    let draw_layer_sel = env.objc.lookup_selector_or_register("drawLayer:inContext:", &mut env.mem);
-    let draw_rect_sel = env.objc.lookup_selector_or_register("drawRect:", &mut env.mem);
+    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
+    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
 
     if !(env.objc.class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class)
         || env
@@ -2028,7 +1848,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer bounds]
 }
 - (())setBounds:(CGRect)bounds {
-    rotation_diag_eagl_view(env, this, "setBounds: (before)");
     let mut bounds = touchhle_cocos_sanitize_rect(bounds);
 
     if crate::env_flag_cached!("TOUCHHLE_FORCE_LANDSCAPE_VIEW_BOUNDS") {
@@ -2058,11 +1877,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     let old_bounds: CGRect = msg![env; layer bounds];
     () = msg![env; layer setBounds:bounds];
-    if bounds != old_bounds {
-        set_needs_layout(env, this);
-    }
     resize_subviews_with_old_size(env, this, old_bounds.size);
-    rotation_diag_eagl_view(env, this, "setBounds: (after)");
 }
 - (CGPoint)center {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
@@ -2083,7 +1898,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer frame]
 }
 - (())setFrame:(CGRect)frame {
-    rotation_diag_eagl_view(env, this, "setFrame: (before)");
     // ULTRAHLE_MINIONJUMP_SETFRAME_BEGIN
     let frame = if ultrahle_minionjump_force_landscape_ccglview(env, this) {
         touchhle_cocos_landscape_rect(env)
@@ -2121,22 +1935,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     let old_bounds: CGRect = msg![env; layer bounds];
     () = msg![env; layer setFrame:frame];
-    let bounds: CGRect = msg![env; layer bounds];
-    if bounds != old_bounds {
-        set_needs_layout(env, this);
-    }
     resize_subviews_with_old_size(env, this, old_bounds.size);
-    rotation_diag_eagl_view(env, this, "setFrame: (after)");
 }
 - (CGAffineTransform)transform {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     msg![env; layer affineTransform]
 }
 - (())setTransform:(CGAffineTransform)transform {
-    rotation_diag_eagl_view(env, this, "setTransform: (before)");
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    () = msg![env; layer setAffineTransform:transform];
-    rotation_diag_eagl_view(env, this, "setTransform: (after)");
+    msg![env; layer setAffineTransform:transform]
 }
 
 - (bool)clearsContextBeforeDrawing { env.objc.borrow::<UIViewHostObject>(this).clears_context_before_drawing }
@@ -2342,13 +2149,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this setBounds:(CGRect { origin: CGPoint::default(), size: new_size })];
 }
 
-// `- (void)setNeedsUpdateOfHomeIndicatorAutoHidden` (iOS 11+)
-//
-// Asks UIKit to re-evaluate whether the home indicator should be hidden. The
-// emulator draws no home indicator, so there is nothing to re-evaluate; the
-// call is accepted instead of hitting the "does not respond" path.
-- (())setNeedsUpdateOfHomeIndicatorAutoHidden {
-}
 @end
 
 };
