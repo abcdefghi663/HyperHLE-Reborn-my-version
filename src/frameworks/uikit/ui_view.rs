@@ -1804,10 +1804,24 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setAlpha:(CGFloat)alpha {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     let prev: CGFloat = msg![env; layer opacity];
-    () = msg![env; layer setOpacity:alpha];
-    if env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak") {
+    let is_ovenbreak = env.bundle.bundle_identifier().starts_with("com.mobliercorp.OvenBreak");
+    let cls_name_opt = if is_ovenbreak {
         let cls = msg![env; this class];
-        let cls_name = env.objc.get_class_name(cls).to_owned();
+        Some(env.objc.get_class_name(cls).to_owned())
+    } else {
+        None
+    };
+    let effective_alpha = if is_ovenbreak
+        && cls_name_opt.as_deref() == Some("CocosTouchForwardingView")
+        && alpha < 0.01
+    {
+        log!("[CTFV-TEST] forcing CocosTouchForwardingView ({:?}) setAlpha {:.3} -> 1.000", this, alpha);
+        1.0
+    } else {
+        alpha
+    };
+    () = msg![env; layer setOpacity:effective_alpha];
+    if let Some(cls_name) = cls_name_opt {
         if cls_name != "UILabel" {
             static ALPHA_DIAG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if ALPHA_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
