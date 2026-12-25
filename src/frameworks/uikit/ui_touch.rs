@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Number of warnings for Move/Up events naming an untracked finger (its Down
 /// never arrived). Proof of lost Downs in "swipes randomly dead" reports.
 static UNTRACKED_TOUCH_WARNS: AtomicUsize = AtomicUsize::new(8);
-static TOUCH_DIAG_REMAINING: AtomicUsize = AtomicUsize::new(150);
+static TOUCH_DIAG_REMAINING: AtomicUsize = AtomicUsize::new(40);
 static TOUCH_BEGAN_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_ENDED_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1038,35 +1038,36 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
 
         let is_multi_touch_enabled: bool = msg![env; view isMultipleTouchEnabled];
         if TOUCH_DIAG_REMAINING.load(Ordering::Relaxed) > 0 {
-            TOUCH_DIAG_REMAINING.fetch_sub(1, Ordering::Relaxed);
             let diag_class: crate::objc::Class = msg![env; view class];
             let diag_class_name = env.objc.get_class_name(diag_class).to_owned();
-            let diag_frame: CGRect = msg![env; view frame];
-            let diag_hidden: bool = msg![env; view isHidden];
-            let diag_alpha: f32 = msg![env; view alpha];
-            let diag_uie: bool = msg![env; view isUserInteractionEnabled];
-            let dlx = location_in_window.x;
-            let dly = location_in_window.y;
-            let dfx = diag_frame.origin.x;
-            let dfy = diag_frame.origin.y;
-            let dfw = diag_frame.size.width;
-            let dfh = diag_frame.size.height;
-            log!(
-                "[TOUCH-DIAG] loc=({:.1},{:.1}) hit={} ({:?}) win={:?} frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2} multi={}",
-                dlx,
-                dly,
-                diag_class_name,
-                view,
-                window,
-                dfx,
-                dfy,
-                dfw,
-                dfh,
-                diag_uie,
-                diag_hidden,
-                diag_alpha,
-                is_multi_touch_enabled,
-            );
+            if diag_class_name == "UIView" {
+                TOUCH_DIAG_REMAINING.fetch_sub(1, Ordering::Relaxed);
+                let subviews: id = msg![env; view subviews];
+                let sub_count: NSUInteger = msg![env; subviews count];
+                let sup: id = msg![env; view superview];
+                let sup_name = if sup != nil {
+                    let sc: crate::objc::Class = msg![env; sup class];
+                    env.objc.get_class_name(sc).to_owned()
+                } else {
+                    "nil".to_string()
+                };
+                log!("[UI-DIAG] hit UIView {:?} superview={} ({:?}) subviews={}", view, sup_name, sup, sub_count);
+                let limit = sub_count.min(10);
+                for si in 0..limit {
+                    let child: id = msg![env; subviews objectAtIndex:si];
+                    let cc: crate::objc::Class = msg![env; child class];
+                    let cname = env.objc.get_class_name(cc).to_owned();
+                    let cf: CGRect = msg![env; child frame];
+                    let cx = cf.origin.x;
+                    let cy = cf.origin.y;
+                    let cw = cf.size.width;
+                    let ch = cf.size.height;
+                    let chidden: bool = msg![env; child isHidden];
+                    let cuie: bool = msg![env; child isUserInteractionEnabled];
+                    let calpha: f32 = msg![env; child alpha];
+                    log!("[UI-DIAG]   sub[{}]={} ({:?}) frame=({:.1},{:.1},{:.1},{:.1}) uie={} hidden={} alpha={:.2}", si, cname, child, cx, cy, cw, ch, cuie, chidden, calpha);
+                }
+            }
         }
         if !is_multi_touch_enabled
             && !touchhle_cocos_should_allow_multitouch(env, view)
@@ -1107,10 +1108,6 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
                 // A live second finger on a single-touch view: like real iOS,
                 // keep the tracked touch intact and drop the newcomer.
                 log_dbg!("Second finger on single-touch view; dropping the new touch.");
-                if TOUCH_DIAG_REMAINING.load(Ordering::Relaxed) > 0 {
-                    TOUCH_DIAG_REMAINING.fetch_sub(1, Ordering::Relaxed);
-                    log!("[TOUCH-DIAG] DROP second finger on single-touch view {:?}", view);
-                }
                 let new_finger = env
                     .framework_state
                     .uikit
