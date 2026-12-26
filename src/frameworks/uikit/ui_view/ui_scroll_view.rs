@@ -286,7 +286,16 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
                 },
             }
         };
-        if is_new || parent_changed || prev_frames[axis] != Some(frame) {
+        let frame_changed = match prev_frames[axis] {
+            Some(prev) => {
+                (prev.origin.x - frame.origin.x).abs() >= 0.25
+                    || (prev.origin.y - frame.origin.y).abs() >= 0.25
+                    || (prev.size.width - frame.size.width).abs() >= 0.25
+                    || (prev.size.height - frame.size.height).abs() >= 0.25
+            }
+            None => true,
+        };
+        if is_new || parent_changed || frame_changed {
             () = msg![env; layer setFrame:frame];
             env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicator_frames[axis] = Some(frame);
         }
@@ -408,11 +417,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setContentOffset:(CGPoint)offset {
     let prev_offset = env.objc.borrow::<UIScrollViewHostObject>(this).content_offset;
+    if offset == prev_offset {
+        return;
+    }
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).content_offset = offset;
 
     let mut bounds: CGRect = msg![env; this bounds];
-    bounds.origin = offset;
-    () = msg![env; this setBounds:bounds];
+    if bounds.origin != offset {
+        bounds.origin = offset;
+        () = msg![env; this setBounds:bounds];
+    }
     let has_visible_indicator = {
         let host = env.objc.borrow::<UIScrollViewHostObject>(this);
         host.is_dragging
@@ -424,9 +438,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         update_indicators(env, this, true);
     }
     () = msg![env; this setNeedsDisplay];
-    if offset != prev_offset {
-        notify_delegate_did_scroll(env, this);
-    }
+    notify_delegate_did_scroll(env, this);
 }
 - (())setContentOffset:(CGPoint)offset animated:(bool)_animated {
     msg![env; this setContentOffset:offset]
@@ -597,7 +609,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let sel = env
             .objc
             .register_host_selector("touchHLEFadeIndicatorsStep:".to_string(), &mut env.mem);
-        let fade_timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.016
+        let fade_timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.008
             target:this selector:sel userInfo:nil repeats:true];
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         host.indicator_fade_timer = fade_timer;
@@ -661,7 +673,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let dx = target.x - current.x;
     let dy = target.y - current.y;
 
-    if dx.abs() < 0.5 && dy.abs() < 0.5 {
+    if dx.abs() < 0.25 && dy.abs() < 0.25 {
         cancel_snap(env, this);
         () = msg![env; this setContentOffset:target];
         () = msg![env; this flashScrollIndicators];
@@ -795,8 +807,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     let touch: id = msg![env; touch_arr objectAtIndex:0u32];
     let bounds: CGRect = msg![env; this bounds];
 
-    let prev_location: CGPoint = msg![env; touch previousLocationInView:this];
-    let new_location: CGPoint = msg![env; touch locationInView:this];
+    let superview: id = msg![env; this superview];
+    let ref_view = if superview != nil { superview } else { this };
+    let prev_location: CGPoint = msg![env; touch previousLocationInView:ref_view];
+    let new_location: CGPoint = msg![env; touch locationInView:ref_view];
 
     let delta_x = new_location.x - prev_location.x;
     let delta_y = new_location.y - prev_location.y;
@@ -883,8 +897,10 @@ pub fn handle_touch_move(env: &mut crate::Environment, this: id, touches: id, be
     let touch: id = msg![env; touch_arr objectAtIndex:0u32];
     let bounds: CGRect = msg![env; this bounds];
 
-    let prev_location: CGPoint = msg![env; touch previousLocationInView:this];
-    let new_location: CGPoint = msg![env; touch locationInView:this];
+    let superview: id = msg![env; this superview];
+    let ref_view = if superview != nil { superview } else { this };
+    let prev_location: CGPoint = msg![env; touch previousLocationInView:ref_view];
+    let new_location: CGPoint = msg![env; touch locationInView:ref_view];
 
     let delta_x = new_location.x - prev_location.x;
     let delta_y = new_location.y - prev_location.y;
@@ -967,7 +983,7 @@ pub fn finish_touch(env: &mut crate::Environment, this: id) {
         let sel: SEL = env
             .objc
             .register_host_selector("touchHLESnapStep:".to_string(), &mut env.mem);
-        let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.016
+        let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.008
             target:this selector:sel userInfo:nil repeats:true];
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         host.snap_timer = timer;
