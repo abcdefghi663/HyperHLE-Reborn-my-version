@@ -61,6 +61,7 @@ pub struct UIScrollViewHostObject {
     snap_timer: id,
     last_snap_time: Option<std::time::Instant>,
     indicators: [id; 2],
+    indicator_parent_layer: id,
     indicator_frames: [Option<CGRect>; 2],
     indicator_visible: [bool; 2],
     indicator_applied_opacity: [f32; 2],
@@ -136,6 +137,7 @@ impl Default for UIScrollViewHostObject {
             snap_timer: nil,
             last_snap_time: None,
             indicators: [nil; 2],
+            indicator_parent_layer: nil,
             indicator_frames: [None, None],
             indicator_visible: [false, false],
             indicator_applied_opacity: [0.0, 0.0],
@@ -147,10 +149,51 @@ impl Default for UIScrollViewHostObject {
     }
 }
 
+fn detach_indicators(env: &mut crate::Environment, view: id) {
+    let (layers, had_parent) = {
+        let host = env.objc.borrow::<UIScrollViewHostObject>(view);
+        (host.indicators, host.indicator_parent_layer != nil)
+    };
+    if !had_parent {
+        return;
+    }
+    for layer in layers {
+        if layer != nil {
+            () = msg![env; layer removeFromSuperlayer];
+        }
+    }
+    let host = env.objc.borrow_mut::<UIScrollViewHostObject>(view);
+    host.indicator_parent_layer = nil;
+    host.indicator_frames = [None, None];
+    host.indicator_visible = [false, false];
+}
+
 fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
-    let bounds: CGRect = msg![env; view bounds];
+    let superview: id = msg![env; view superview];
+    if superview == nil {
+        let (layers, prev_visible, prev_opacity) = {
+            let host = env.objc.borrow::<UIScrollViewHostObject>(view);
+            (
+                host.indicators,
+                host.indicator_visible,
+                host.indicator_applied_opacity,
+            )
+        };
+        for (axis, layer) in layers.into_iter().enumerate() {
+            if layer != nil && (prev_visible[axis] || prev_opacity[axis] != 0.0) {
+                () = msg![env; layer setHidden:true];
+                () = msg![env; layer setOpacity:0.0f32];
+                let host = env.objc.borrow_mut::<UIScrollViewHostObject>(view);
+                host.indicator_visible[axis] = false;
+                host.indicator_applied_opacity[axis] = 0.0;
+            }
+        }
+        return;
+    }
+
+    let scroll_frame: CGRect = msg![env; view frame];
     let content: CGSize = msg![env; view contentSize];
-    let (enabled, white, layers, prev_frames, prev_visible, prev_opacity, opacity) = {
+    let (enabled, white, layers, prev_parent, prev_frames, prev_visible, prev_opacity, opacity) = {
         let host = env.objc.borrow::<UIScrollViewHostObject>(view);
         (
             [
@@ -159,19 +202,35 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
             ],
             host.indicator_style == 2,
             host.indicators,
+            host.indicator_parent_layer,
             host.indicator_frames,
             host.indicator_visible,
             host.indicator_applied_opacity,
             host.indicator_opacity,
         )
     };
-    let parent: id = msg![env; view layer];
+    let parent: id = msg![env; superview layer];
+    let parent_changed = prev_parent != parent;
+    if parent_changed {
+        for layer in layers {
+            if layer != nil {
+                if prev_parent != nil {
+                    () = msg![env; layer removeFromSuperlayer];
+                }
+                () = msg![env; parent addSublayer:layer];
+            }
+        }
+        let host = env.objc.borrow_mut::<UIScrollViewHostObject>(view);
+        host.indicator_parent_layer = parent;
+        host.indicator_frames = [None, None];
+    }
+
     for (axis, layer) in layers.into_iter().enumerate() {
         let content_offset = env.objc.borrow::<UIScrollViewHostObject>(view).content_offset;
         let (length, total, offset) = if axis == 0 {
-            (bounds.size.width, content.width, content_offset.x)
+            (scroll_frame.size.width, content.width, content_offset.x)
         } else {
-            (bounds.size.height, content.height, content_offset.y)
+            (scroll_frame.size.height, content.height, content_offset.y)
         };
         if !visible || !enabled[axis] || total <= length || length <= 12.0 {
             if layer != nil && (prev_visible[axis] || prev_opacity[axis] != 0.0) {
@@ -192,7 +251,9 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
             () = msg![env; child setBackgroundColor:cg];
             () = msg![env; child setCornerRadius:2.0f32];
             () = msg![env; parent addSublayer:child];
-            env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicators[axis] = child;
+            let host = env.objc.borrow_mut::<UIScrollViewHostObject>(view);
+            host.indicators[axis] = child;
+            host.indicator_parent_layer = parent;
             child
         } else {
             layer
@@ -201,26 +262,31 @@ fn update_indicators(env: &mut crate::Environment, view: id, visible: bool) {
         let size = (track * length / total).max(6.0);
         let progress = (offset / (total - length)).clamp(0.0, 1.0);
         let start = 3.0 + progress * (track - size);
-        let mut frame = CGRect {
-            origin: content_offset,
-            size: bounds.size,
-        };
-        if axis == 0 {
-            frame.origin.x += start;
-            frame.origin.y += bounds.size.height - 6.0;
-            frame.size = CGSize {
-                width: size,
-                height: 4.0,
-            };
+        // Placed in superview.layer coordinates (NOT affected by self.bounds.origin).
+        let frame = if axis == 0 {
+            CGRect {
+                origin: CGPoint {
+                    x: scroll_frame.origin.x + start,
+                    y: scroll_frame.origin.y + scroll_frame.size.height - 6.0,
+                },
+                size: CGSize {
+                    width: size,
+                    height: 4.0,
+                },
+            }
         } else {
-            frame.origin.x += bounds.size.width - 6.0;
-            frame.origin.y += start;
-            frame.size = CGSize {
-                width: 4.0,
-                height: size,
-            };
-        }
-        if is_new || prev_frames[axis] != Some(frame) {
+            CGRect {
+                origin: CGPoint {
+                    x: scroll_frame.origin.x + scroll_frame.size.width - 6.0,
+                    y: scroll_frame.origin.y + start,
+                },
+                size: CGSize {
+                    width: 4.0,
+                    height: size,
+                },
+            }
+        };
+        if is_new || parent_changed || prev_frames[axis] != Some(frame) {
             () = msg![env; layer setFrame:frame];
             env.objc.borrow_mut::<UIScrollViewHostObject>(view).indicator_frames[axis] = Some(frame);
         }
@@ -369,11 +435,26 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setFrame:(CGRect)frame {
     () = msg_super![env; this setFrame:frame];
     sync_bounds_to_content_offset(env, this);
+    let has_visible_indicator = {
+        let host = env.objc.borrow::<UIScrollViewHostObject>(this);
+        host.is_dragging
+            || host.is_decelerating
+            || host.indicator_timer != nil
+            || host.indicator_fade_timer != nil
+    };
+    if has_visible_indicator {
+        update_indicators(env, this, true);
+    }
 }
 
 - (())layoutSubviews {
     () = msg_super![env; this layoutSubviews];
     sync_bounds_to_content_offset(env, this);
+}
+
+- (())willMoveToSuperview:(id)new_superview {
+    detach_indicators(env, this);
+    () = msg_super![env; this willMoveToSuperview:new_superview];
 }
 
 - (())didMoveToSuperview {
