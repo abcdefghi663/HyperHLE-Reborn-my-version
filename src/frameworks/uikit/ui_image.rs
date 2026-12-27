@@ -123,6 +123,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     if path == nil {
         log!("UIImage imageNamed: {:?} not found in bundle", name_str);
+        if name_str.eq_ignore_ascii_case("particleTexture.png") {
+            log!("[UIIMAGE-DIAG] imageNamed returning nil for missing {:?}", name_str);
+            return nil;
+        }
     }
 
     if State::get(env).cached_images.len() > CACHE_SIZE {
@@ -227,6 +231,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
     let Ok(bytes) = bytes else {
+        static MISSING_FILE_LOG_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if MISSING_FILE_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30 {
+            log!("[UIIMAGE-DIAG] initWithContentsOfFile missing: {:?}", path_str);
+        }
+        if lower_path.ends_with("particletexture.png") {
+            log!("[UIIMAGE-DIAG] initWithContentsOfFile returning nil for {:?}", path_str);
+            () = msg![env; this dealloc];
+            return nil;
+        }
         env.objc.borrow_mut::<UIImageHostObject>(this).cg_image = get_dummy_cg_image(env);
         return this;
     };
