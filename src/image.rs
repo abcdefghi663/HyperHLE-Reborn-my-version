@@ -5,8 +5,8 @@
  */
 //! Image decoding.
 //!
-//! Currently, supports PNG (treated as 8-bit sRGB), JPEG, BMP, GIF, and TGA
-//! files.
+//! Currently, supports PNG (treated as 8-bit sRGB), JPEG, BMP, GIF, TGA,
+//! and baseline uncompressed TIFF files.
 //!
 //! Implemented as a wrapper around the C library stb_image, since it supports
 //! "CgBI" PNG files (an Apple proprietary extension used in iPhone OS apps).
@@ -38,9 +38,15 @@ enum PixelStore {
 }
 
 const PNG_MAGIC_NUMBER: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const TIFF_BE_MAGIC: [u8; 4] = [b'M', b'M', 0, 42];
+const TIFF_LE_MAGIC: [u8; 4] = [b'I', b'I', 42, 0];
 
 impl Image {
     pub fn from_bytes(bytes: &[u8]) -> Result<Image, String> {
+        if bytes.starts_with(&TIFF_BE_MAGIC) || bytes.starts_with(&TIFF_LE_MAGIC) {
+            return decode_tiff(bytes);
+        }
+
         let len: c_int = bytes.len().try_into().unwrap();
         let mut x: c_int = 0;
         let mut y: c_int = 0;
@@ -408,9 +414,225 @@ pub fn decode_pvrtc_with_alpha(
     rgba8_data
 }
 
+
+/// Minimal zero-dependency decoder for baseline uncompressed TIFF images
+/// (both big-endian `MM\0*` and little-endian `II*\0`), supporting 8-bit
+/// chunky RGB/RGBA (`PhotometricInterpretation == 2`, `Compression == 1`).
+///
+/// Needed because `stb_image` does not support TIFF, while iOS apps (such as
+/// OvenBreak 2.11's `axe_eye_particle.plist`) can embed uncompressed TIFF
+/// textures in `textureImageData`.
+fn decode_tiff(bytes: &[u8]) -> Result<Image, String> {
+    if bytes.len() < 8 {
+        return Err("TIFF header truncated".to_string());
+    }
+    let big_endian = if bytes.starts_with(&TIFF_BE_MAGIC) {
+        true
+    } else if bytes.starts_with(&TIFF_LE_MAGIC) {
+        false
+    } else {
+        return Err("Invalid TIFF magic".to_string());
+    };
+
+    let read_u16 = |off: usize| -> Result<u16, String> {
+        let slice = bytes
+            .get(off..off + 2)
+            .ok_or_else(|| "TIFF read_u16 out of bounds".to_string())?;
+        let arr: [u8; 2] = slice.try_into().unwrap();
+        Ok(if big_endian {
+            u16::from_be_bytes(arr)
+        } else {
+            u16::from_le_bytes(arr)
+        })
+    };
+    let read_u32 = |off: usize| -> Result<u32, String> {
+        let slice = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| "TIFF read_u32 out of bounds".to_string())?;
+        let arr: [u8; 4] = slice.try_into().unwrap();
+        Ok(if big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        })
+    };
+
+    let read_tag_values = |field_type: u16, count: u32, raw_off: usize| -> Result<Vec<u32>, String> {
+        let elem_size: usize = match field_type {
+            1 => 1, // BYTE
+            3 => 2, // SHORT
+            4 => 4, // LONG
+            _ => return Ok(Vec::new()),
+        };
+        let total = (count as usize)
+            .checked_mul(elem_size)
+            .ok_or_else(|| "TIFF tag size overflow".to_string())?;
+        let data_off = if total <= 4 {
+            raw_off
+        } else {
+            read_u32(raw_off)? as usize
+        };
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            let p = data_off + i * elem_size;
+            let v = match field_type {
+                1 => *bytes
+                    .get(p)
+                    .ok_or_else(|| "TIFF BYTE tag out of bounds".to_string())?
+                    as u32,
+                3 => read_u16(p)? as u32,
+                4 => read_u32(p)?,
+                _ => unreachable!(),
+            };
+            out.push(v);
+        }
+        Ok(out)
+    };
+
+    let ifd_off = read_u32(4)? as usize;
+    let num_entries = read_u16(ifd_off)? as usize;
+
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut bits_per_sample: Vec<u32> = Vec::new();
+    let mut compression: u32 = 1;
+    let mut photometric: Option<u32> = None;
+    let mut strip_offsets: Vec<u32> = Vec::new();
+    let mut samples_per_pixel: u32 = 1;
+    let mut strip_byte_counts: Vec<u32> = Vec::new();
+    let mut planar_config: u32 = 1;
+    let mut extra_samples: Vec<u32> = Vec::new();
+
+    for i in 0..num_entries {
+        let entry = ifd_off + 2 + i * 12;
+        let tag = read_u16(entry)?;
+        let field_type = read_u16(entry + 2)?;
+        let count = read_u32(entry + 4)?;
+        let val_off = entry + 8;
+
+        match tag {
+            256 => width = read_tag_values(field_type, count, val_off)?.first().copied(),
+            257 => height = read_tag_values(field_type, count, val_off)?.first().copied(),
+            258 => bits_per_sample = read_tag_values(field_type, count, val_off)?,
+            259 => {
+                if let Some(v) = read_tag_values(field_type, count, val_off)?.first().copied() {
+                    compression = v;
+                }
+            }
+            262 => photometric = read_tag_values(field_type, count, val_off)?.first().copied(),
+            273 => strip_offsets = read_tag_values(field_type, count, val_off)?,
+            277 => {
+                if let Some(v) = read_tag_values(field_type, count, val_off)?.first().copied() {
+                    samples_per_pixel = v;
+                }
+            }
+            279 => strip_byte_counts = read_tag_values(field_type, count, val_off)?,
+            284 => {
+                if let Some(v) = read_tag_values(field_type, count, val_off)?.first().copied() {
+                    planar_config = v;
+                }
+            }
+            338 => extra_samples = read_tag_values(field_type, count, val_off)?,
+            _ => {}
+        }
+    }
+
+    let width = width.ok_or_else(|| "TIFF missing ImageWidth".to_string())?;
+    let height = height.ok_or_else(|| "TIFF missing ImageLength".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("TIFF has zero dimension".to_string());
+    }
+    if compression != 1 {
+        return Err(format!("Unsupported TIFF compression: {}", compression));
+    }
+    if planar_config != 1 {
+        return Err(format!("Unsupported TIFF planar config: {}", planar_config));
+    }
+    if photometric != Some(2) {
+        return Err(format!(
+            "Unsupported TIFF photometric interpretation: {:?}",
+            photometric
+        ));
+    }
+    if samples_per_pixel != 3 && samples_per_pixel != 4 {
+        return Err(format!(
+            "Unsupported TIFF SamplesPerPixel: {}",
+            samples_per_pixel
+        ));
+    }
+    if !bits_per_sample.is_empty() && bits_per_sample.iter().any(|&b| b != 8) {
+        return Err(format!(
+            "Unsupported TIFF BitsPerSample: {:?}",
+            bits_per_sample
+        ));
+    }
+    if strip_offsets.is_empty() {
+        return Err("TIFF missing StripOffsets".to_string());
+    }
+
+    let spp = samples_per_pixel as usize;
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "TIFF dimensions overflow".to_string())?;
+    let expected_src = total_pixels
+        .checked_mul(spp)
+        .ok_or_else(|| "TIFF buffer overflow".to_string())?;
+
+    let mut raw = Vec::with_capacity(expected_src);
+    for (idx, &off) in strip_offsets.iter().enumerate() {
+        let start = off as usize;
+        let count = strip_byte_counts
+            .get(idx)
+            .copied()
+            .map(|c| c as usize)
+            .unwrap_or_else(|| expected_src.saturating_sub(raw.len()));
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| "TIFF strip offset overflow".to_string())?;
+        let slice = bytes
+            .get(start..end)
+            .ok_or_else(|| "TIFF strip data out of bounds".to_string())?;
+        raw.extend_from_slice(slice);
+        if raw.len() >= expected_src {
+            raw.truncate(expected_src);
+            break;
+        }
+    }
+    if raw.len() < expected_src {
+        return Err(format!(
+            "TIFF pixel data truncated: got {} of {} bytes",
+            raw.len(),
+            expected_src
+        ));
+    }
+
+    let mut rgba = Vec::with_capacity(total_pixels * 4);
+    if spp == 4 {
+        let unassociated_alpha = extra_samples.first().copied() == Some(2);
+        rgba.extend_from_slice(&raw);
+        if unassociated_alpha {
+            // Premultiply RGB by alpha to match Image's premultiplied RGBA contract.
+            let mut i = 0;
+            while i < rgba.len() {
+                let a = rgba[i + 3] as f32 / 255.0;
+                rgba[i] = (rgba[i] as f32 * a) as u8;
+                rgba[i + 1] = (rgba[i + 1] as f32 * a) as u8;
+                rgba[i + 2] = (rgba[i + 2] as f32 * a) as u8;
+                i += 4;
+            }
+        }
+    } else {
+        for chunk in raw.chunks_exact(3) {
+            rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+        }
+    }
+
+    Ok(Image::from_pixels(width, height, rgba))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_pvrtc_with_alpha, icon_corner_radius};
+    use super::{decode_pvrtc_with_alpha, decode_tiff, icon_corner_radius};
 
     #[test]
     fn icon_corner_radius_scales_with_resolution() {
@@ -452,5 +674,37 @@ mod tests {
         assert_eq!(decode_checksum(512, 512, false), 0xabfa_9dae_71e5_095d);
         assert_eq!(decode_checksum(512, 512, true), 0xd44a_a11d_f63a_0446);
         assert_eq!(decode_checksum(1024, 512, true), 0x99ac_697d_389a_6a2a);
+    }
+
+    #[test]
+    fn decode_tiff_big_endian_rgba_unassociated() {
+        // 1x1 big-endian uncompressed RGBA TIFF with ExtraSamples = 2 (unassociated).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"MM");
+        tiff.extend_from_slice(&42u16.to_be_bytes());
+        tiff.extend_from_slice(&12u32.to_be_bytes()); // IFD0 offset (after 4-byte pixel)
+        tiff.extend_from_slice(&[200, 100, 50, 128]); // 1x1 pixel at offset 8
+
+        let push_entry = |buf: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: [u8; 4]| {
+            buf.extend_from_slice(&tag.to_be_bytes());
+            buf.extend_from_slice(&typ.to_be_bytes());
+            buf.extend_from_slice(&count.to_be_bytes());
+            buf.extend_from_slice(&val);
+        };
+        tiff.extend_from_slice(&9u16.to_be_bytes()); // 9 IFD entries
+        push_entry(&mut tiff, 256, 4, 1, 1u32.to_be_bytes()); // ImageWidth
+        push_entry(&mut tiff, 257, 4, 1, 1u32.to_be_bytes()); // ImageLength
+        push_entry(&mut tiff, 259, 3, 1, [0, 1, 0, 0]); // Compression = 1
+        push_entry(&mut tiff, 262, 3, 1, [0, 2, 0, 0]); // Photometric = 2 (RGB)
+        push_entry(&mut tiff, 273, 4, 1, 8u32.to_be_bytes()); // StripOffsets = 8
+        push_entry(&mut tiff, 277, 3, 1, [0, 4, 0, 0]); // SamplesPerPixel = 4
+        push_entry(&mut tiff, 279, 4, 1, 4u32.to_be_bytes()); // StripByteCounts = 4
+        push_entry(&mut tiff, 284, 3, 1, [0, 1, 0, 0]); // PlanarConfiguration = 1
+        push_entry(&mut tiff, 338, 3, 1, [0, 2, 0, 0]); // ExtraSamples = 2
+        tiff.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
+
+        let img = decode_tiff(&tiff).expect("TIFF decode should succeed");
+        assert_eq!(img.dimensions(), (1, 1));
+        assert_eq!(img.pixels(), &[100, 50, 25, 128]);
     }
 }
