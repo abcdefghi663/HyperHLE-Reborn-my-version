@@ -44,7 +44,17 @@ const TIFF_LE_MAGIC: [u8; 4] = [b'I', b'I', 42, 0];
 impl Image {
     pub fn from_bytes(bytes: &[u8]) -> Result<Image, String> {
         if bytes.starts_with(&TIFF_BE_MAGIC) || bytes.starts_with(&TIFF_LE_MAGIC) {
-            return decode_tiff(bytes);
+            let res = decode_tiff(bytes);
+            match &res {
+                Ok(img) => log!(
+                    "[TIFF-DIAG] ok {}x{} bytes={}",
+                    img.dimensions().0,
+                    img.dimensions().1,
+                    bytes.len()
+                ),
+                Err(e) => log!("[TIFF-DIAG] err={} bytes={}", e, bytes.len()),
+            }
+            return res;
         }
 
         let len: c_int = bytes.len().try_into().unwrap();
