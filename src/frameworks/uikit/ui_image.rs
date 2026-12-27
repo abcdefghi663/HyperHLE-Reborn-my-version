@@ -260,9 +260,19 @@ pub const CLASSES: ClassExports = objc_classes! {
         return this;
     }
     let slice = ns_data::to_rust_slice(env, data);
-    let Ok(image) = Image::from_bytes(slice) else {
-        env.objc.borrow_mut::<UIImageHostObject>(this).cg_image = get_dummy_cg_image(env);
-        return this;
+    let image = match Image::from_bytes(slice) {
+        Ok(img) => img,
+        Err(err) => {
+            let head: Vec<u8> = slice.iter().take(8).copied().collect();
+            log!(
+                "[UIIMAGE-DIAG] initWithData failed len={} head={:02x?} err={:?}",
+                slice.len(),
+                head,
+                err
+            );
+            env.objc.borrow_mut::<UIImageHostObject>(this).cg_image = get_dummy_cg_image(env);
+            return this;
+        }
     };
     env.objc.borrow_mut::<UIImageHostObject>(this).cg_image = cg_image::from_image(env, image);
     this
