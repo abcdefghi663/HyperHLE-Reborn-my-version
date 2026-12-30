@@ -197,6 +197,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (CGRect)bounds {
     let (width, height) = screen_size_for_current_orientation(env);
+    log!("[SCALE-DIAG] UIScreen.bounds -> {}x{}", width, height);
     if crate::env_flag_cached!("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS") {
         log!(
             "TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS=1: UIScreen bounds reporting {}x{}",
@@ -242,7 +243,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 // MARK: - Scale
 
 - (CGFloat)scale {
-    env.window().screen_scale() as CGFloat
+    let s = env.window().screen_scale() as CGFloat;
+log!("[SCALE-DIAG] UIScreen.scale -> {}", s);
+s
+
 }
 
 - (CGFloat)nativeScale {
