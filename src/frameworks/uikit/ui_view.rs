@@ -1755,6 +1755,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGFloat)contentScaleFactor { env.objc.borrow::<UIViewHostObject>(this).content_scale_factor }
 - (())setContentScaleFactor:(CGFloat)scale {
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    log!("[SCALE-DIAG] UIView {:?} setContentScaleFactor: {} (safe={})", this, scale, safe_scale);
     env.objc.borrow_mut::<UIViewHostObject>(this).content_scale_factor = safe_scale;
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     if let Some(sel) = env.objc.lookup_selector("setContentsScale:") {
