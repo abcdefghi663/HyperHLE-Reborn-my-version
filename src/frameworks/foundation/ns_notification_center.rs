@@ -7,6 +7,7 @@
 
 use super::ns_notification::NSNotificationName;
 use super::ns_string;
+use super::NSUInteger;
 
 use crate::abi::{CallFromHost, GuestFunction};
 use crate::objc::{
@@ -20,6 +21,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct State {
     default_center: Option<id>,
+    default_queue: Option<id>,
 }
 
 /// A registered observer.
@@ -67,6 +69,11 @@ struct NSNotificationCenterHostObject {
     cf_observers: Vec<CfObserver>,
 }
 impl HostObject for NSNotificationCenterHostObject {}
+
+struct NSNotificationQueueHostObject {
+    notification_center: id,
+}
+impl HostObject for NSNotificationQueueHostObject {}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -424,6 +431,91 @@ pub const CLASSES: ClassExports = objc_classes! {
                                                       userInfo:user_info];
     let _: () = msg![env; this postNotification:notification];
     release(env, notification);
+}
+
+@end
+
+@implementation NSNotificationQueue: NSObject
+
++ (id)allocWithZone:(NSZonePtr)_zone {
+    let host_object = Box::new(NSNotificationQueueHostObject {
+        notification_center: nil,
+    });
+    env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+
++ (id)defaultQueue {
+    if let Some(q) = env.framework_state.foundation.ns_notification_center.default_queue {
+        q
+    } else {
+        let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+        let new: id = msg![env; this alloc];
+        let new: id = msg![env; new initWithNotificationCenter:center];
+        env.framework_state.foundation.ns_notification_center.default_queue = Some(new);
+        new
+    }
+}
+
+- (id)initWithNotificationCenter:(id)notification_center {
+    retain(env, notification_center);
+    env.objc
+        .borrow_mut::<NSNotificationQueueHostObject>(this)
+        .notification_center = notification_center;
+    this
+}
+
+- (())dealloc {
+    let notification_center = env
+        .objc
+        .borrow::<NSNotificationQueueHostObject>(this)
+        .notification_center;
+    release(env, notification_center);
+    env.objc.dealloc_object(this, &mut env.mem);
+}
+
+- (())enqueueNotification:(id)notification
+             postingStyle:(NSUInteger)posting_style {
+    msg![env; this enqueueNotification:notification
+                          postingStyle:posting_style
+                          coalesceMask:0u32
+                              forModes:nil]
+}
+
+- (())enqueueNotification:(id)notification
+             postingStyle:(NSUInteger)posting_style
+             coalesceMask:(NSUInteger)coalesce_mask
+                 forModes:(id)modes {
+    log_dbg!(
+        "[(NSNotificationQueue*){:?} enqueueNotification:{:?} postingStyle:{} coalesceMask:{} forModes:{:?}]",
+        this,
+        notification,
+        posting_style,
+        coalesce_mask,
+        modes,
+    );
+    if notification == nil {
+        return;
+    }
+    let center = env
+        .objc
+        .borrow::<NSNotificationQueueHostObject>(this)
+        .notification_center;
+    let center = if center != nil {
+        center
+    } else {
+        msg_class![env; NSNotificationCenter defaultCenter]
+    };
+    let _: () = msg![env; center postNotification:notification];
+}
+
+- (())dequeueNotificationsMatching:(id)notification
+                      coalesceMask:(NSUInteger)coalesce_mask {
+    log_dbg!(
+        "TODO: [(NSNotificationQueue*){:?} dequeueNotificationsMatching:{:?} coalesceMask:{}] (notifications are posted synchronously)",
+        this,
+        notification,
+        coalesce_mask,
+    );
 }
 
 @end
