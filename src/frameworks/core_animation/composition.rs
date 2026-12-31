@@ -520,7 +520,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let is_irodeo_dump = env
         .bundle
         .bundle_identifier()
-        .eq_ignore_ascii_case("com.mobliercorp.iRodeo");
+        .to_ascii_lowercase()
+        .contains("irodeo");
     let flag_dump = crate::env_flag_cached!("TOUCHHLE_DUMP_LAYER_TREE");
     if flag_dump || is_irodeo_dump {
         use std::sync::atomic::{AtomicU32, Ordering};
