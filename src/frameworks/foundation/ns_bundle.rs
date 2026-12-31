@@ -1216,16 +1216,13 @@ fn path_for_resource_helper(
             // (e.g. OvenBreak 2's iphone_SD/ vs iphone_HD/ vs iphone_SD_Test/)
             // do not flip scale across launches due to unsorted filesystem
             // iteration order.
-            let prefer_hd = {
-                let family = env.device_family();
+            let prefer_hd = env.window.as_ref().map_or(false, |w| {
+                let family = w.device_family();
                 let machine = family.machine_name();
                 let is_hd_ipad = family.is_ipad() && !machine.starts_with("iPad1,");
-                let is_retina = env
-                    .window
-                    .as_ref()
-                    .map_or(false, |w| (w.screen_scale() as f32) >= 2.0);
+                let is_retina = (w.screen_scale() as f32) >= 2.0;
                 is_hd_ipad || is_retina
-            };
+            });
             let dir_rank = |name_lower: &str| -> u8 {
                 if name_lower.ends_with("_test") || name_lower == "test" {
                     return 3;
