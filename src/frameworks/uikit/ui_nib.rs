@@ -580,13 +580,10 @@ fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Resul
     }
 
     if objects != nil {
-        let enumerator: id = msg![env; objects objectEnumerator];
-        if enumerator != nil {
-            loop {
-                let next: id = msg![env; enumerator nextObject];
-                if next == nil {
-                    break;
-                }
+        let objects_count: NSUInteger = msg![env; objects count];
+        for i in 0..objects_count {
+            let next: id = msg![env; objects objectAtIndex:i];
+            if next != nil {
                 () = msg![env; next awakeFromNib];
             }
         }
