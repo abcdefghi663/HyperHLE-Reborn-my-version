@@ -70,6 +70,7 @@ struct NSNotificationCenterHostObject {
 }
 impl HostObject for NSNotificationCenterHostObject {}
 
+#[derive(Default)]
 struct NSNotificationQueueHostObject {
     notification_center: id,
 }
