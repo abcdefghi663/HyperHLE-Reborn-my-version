@@ -2240,6 +2240,24 @@ impl Window {
                 // SDL2 reports acceleration in units of m/s^2.
                 let gravity: f32 = 9.80665; // SDL_STANDARD_GRAVITY
                 let (x, y, z) = (x / gravity, y / gravity, z / gravity);
+                {
+                    use std::sync::atomic::{AtomicU32, Ordering};
+                    static ACCEL_N: AtomicU32 = AtomicU32::new(0);
+                    let n = ACCEL_N.fetch_add(1, Ordering::Relaxed);
+                    if n % 60 == 0 && n <= 600 {
+                        log!(
+                            "[ACCEL-DIAG] #{} orient={:?} raw=({:.3},{:.3},{:.3}) g=({:.3},{:.3},{:.3})",
+                            n,
+                            self.device_orientation,
+                            data[0],
+                            data[1],
+                            data[2],
+                            x,
+                            y,
+                            z
+                        );
+                    }
+                }
                 return accelerometer_compat_remap(x, y, z);
             }
         }
