@@ -517,22 +517,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     }
     std::mem::drop(gles);
 
-    let is_irodeo_dump = env
-        .bundle
-        .bundle_identifier()
-        .to_ascii_lowercase()
-        .contains("irodeo");
-    let flag_dump = crate::env_flag_cached!("TOUCHHLE_DUMP_LAYER_TREE");
-    if flag_dump || is_irodeo_dump {
+    if crate::env_flag_cached!("TOUCHHLE_DUMP_LAYER_TREE") {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
-        let frame_n = N.fetch_add(1, Ordering::Relaxed);
-        let should_dump = if flag_dump {
-            frame_n % 600 == 0
-        } else {
-            frame_n % 180 == 60 && frame_n <= 2100
-        };
-        if should_dump {
+        if N.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
             fn dump(env: &Environment, layer: id, depth: usize) {
                 let h = env.objc.borrow::<CALayerHostObject>(layer);
                 let delegate: id = h.delegate_for_debug();
@@ -568,10 +556,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             for &root in &window_layers {
                 dump(env, root, 0);
             }
-            if flag_dump {
-                for (i, t) in env.threads.iter().enumerate() {
-                    log!("THREAD {} current={} {:?}", i, i == env.current_thread, t);
-                }
+            for (i, t) in env.threads.iter().enumerate() {
+                log!("THREAD {} current={} {:?}", i, i == env.current_thread, t);
             }
         }
     }
@@ -1007,6 +993,45 @@ unsafe fn composite_layer_recursive(
         );
         gles.TexCoordPointer(2, gles11::FLOAT, 0, 0 as *const GLvoid);
         gles.Enable(gles11::TEXTURE_2D);
+        if host_obj.contents != nil && host_obj.contents_gravity != "resize" {
+            if let Some((cw_px, ch_px)) = texture_size {
+                let scale = if host_obj.contents_scale > 0.0 {
+                    host_obj.contents_scale
+                } else {
+                    1.0
+                };
+                let cw = cw_px as f32 / scale;
+                let ch = ch_px as f32 / scale;
+                let bx = host_obj.bounds.origin.x;
+                let by = host_obj.bounds.origin.y;
+                let bw = host_obj.bounds.size.width;
+                let bh = host_obj.bounds.size.height;
+                // ui_view.rs maps UIViewContentMode to iOS kCAGravity* strings
+                // (where visual top is "bottom" and visual bottom is "top"
+                // because UIKit layers are Y-down relative to CA's Y-up default).
+                let rect = match host_obj.contents_gravity.as_str() {
+                    "center" => Some((bx + (bw - cw) * 0.5, by + (bh - ch) * 0.5, cw, ch)),
+                    "bottom" => Some((bx + (bw - cw) * 0.5, by, cw, ch)), // Top
+                    "top" => Some((bx + (bw - cw) * 0.5, by + (bh - ch), cw, ch)), // Bottom
+                    "left" => Some((bx, by + (bh - ch) * 0.5, cw, ch)),   // Left
+                    "right" => Some((bx + (bw - cw), by + (bh - ch) * 0.5, cw, ch)), // Right
+                    "bottomLeft" => Some((bx, by, cw, ch)),               // TopLeft
+                    "bottomRight" => Some((bx + (bw - cw), by, cw, ch)),  // TopRight
+                    "topLeft" => Some((bx, by + (bh - ch), cw, ch)),      // BottomLeft
+                    "topRight" => Some((bx + (bw - cw), by + (bh - ch), cw, ch)), // BottomRight
+                    _ => None,
+                };
+                if let Some((dx, dy, dw, dh)) = rect {
+                    gles.MatrixMode(gles11::MODELVIEW);
+                    load_matrix(
+                        gles.as_mut(),
+                        Matrix::<4>::from(&Matrix::scale_2d(dw, dh))
+                            .multiply(&Matrix::translate_3d(dx, dy, 0.0))
+                            .multiply(&cumulative_transform),
+                    );
+                }
+            }
+        }
         gles.DrawElements(
             gles11::TRIANGLES,
             SQUARE_INDICES.len() as _,
