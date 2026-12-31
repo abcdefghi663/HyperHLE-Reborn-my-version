@@ -1074,6 +1074,17 @@ fn localized_info_dictionary(env: &mut Environment, bundle: id) -> id {
 // MARK: - path_for_resource_helper
 // =========================================================================
 
+fn log_res_diag(env: &mut Environment, label: &str, name: id, ext: id, result: id) {
+    static RES_DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = RES_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 120 {
+        let name_s = if name == nil { "nil".to_string() } else { ns_string::to_rust_string(env, name).into_owned() };
+        let ext_s = if ext == nil { "nil".to_string() } else { ns_string::to_rust_string(env, ext).into_owned() };
+        let res_s = if result == nil { "nil".to_string() } else { ns_string::to_rust_string(env, result).into_owned() };
+        log!("[RES-DIAG] #{} {} name={:?} ext={:?} -> {:?}", n + 1, label, name_s, ext_s, res_s);
+    }
+}
+
 fn path_for_resource_helper(
     env: &mut Environment,
     bundle: id,
@@ -1136,6 +1147,7 @@ fn path_for_resource_helper(
     let file_manager: id = msg_class![env; NSFileManager defaultManager];
     let file_exists: bool = msg![env; file_manager fileExistsAtPath:path];
     if file_exists {
+        log_res_diag(env, "hit", name, extension, path);
         return path;
     }
 
@@ -1194,7 +1206,9 @@ fn path_for_resource_helper(
                 .map(|e| format!("{}/{}", parent_str, e))
         });
         if let Some(full) = found {
-            return ns_string::from_rust_string(env, full);
+            let res = ns_string::from_rust_string(env, full);
+            log_res_diag(env, "ci", name, extension, res);
+            return res;
         }
     }
 
@@ -1241,12 +1255,15 @@ fn path_for_resource_helper(
                     if is_dir {
                         stack.push(full);
                     } else if entry.to_lowercase() == wanted {
-                        return ns_string::from_rust_string(env, full);
+                        let res = ns_string::from_rust_string(env, full);
+                        log_res_diag(env, "dfs", name, extension, res);
+                        return res;
                     }
                 }
             }
         }
     }
+    log_res_diag(env, "miss", name, extension, nil);
     nil
 }
 
