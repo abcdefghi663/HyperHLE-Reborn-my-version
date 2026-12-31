@@ -214,6 +214,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let path_str = ns_string::to_rust_string(env, path);
     let bytes = env.fs.read(GuestPath::new(&path_str));
+    {
+        static UIIMG_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let n = UIIMG_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 60 {
+            log!(
+                "[UIIMG-DIAG] #{} path={:?} ok={}",
+                n + 1,
+                path_str,
+                bytes.is_ok()
+            );
+        }
+    }
     let lower_path = path_str.to_ascii_lowercase();
     if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES")
         && [".fnt", ".png", ".plist", ".jpg", ".jpeg"]
