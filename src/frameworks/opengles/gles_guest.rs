@@ -798,16 +798,13 @@ fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height:
     }
 
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static SEEN: AtomicBool = AtomicBool::new(false);
-        if !SEEN.swap(true, Ordering::Relaxed) {
-            log!(
-                "First glViewport({}, {}, {}, {}) [this log will only be shown once]",
-                x,
-                y,
-                width,
-                height
-            );
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<(GLint, GLint, GLsizei, GLsizei)>> = Mutex::new(None);
+        let cur = (x, y, width, height);
+        let mut last = LAST.lock().unwrap();
+        if *last != Some(cur) {
+            *last = Some(cur);
+            log!("[SCALE-DIAG] glViewport({}, {}, {}, {})", x, y, width, height);
         }
     }
     let factor = env.options.scale_hack.get() as GLsizei;
@@ -4166,7 +4163,7 @@ fn glUniformMatrix4fv(
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let n = (count as usize) * 16;
         let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
-        if crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") && location >= 0 {
+        if location >= 0 {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if seen < 8 {
