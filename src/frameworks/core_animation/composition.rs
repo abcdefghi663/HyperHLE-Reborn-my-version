@@ -517,10 +517,21 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     }
     std::mem::drop(gles);
 
-    if crate::env_flag_cached!("TOUCHHLE_DUMP_LAYER_TREE") {
+    let is_irodeo_dump = env
+        .bundle
+        .bundle_identifier()
+        .eq_ignore_ascii_case("com.mobliercorp.iRodeo");
+    let flag_dump = crate::env_flag_cached!("TOUCHHLE_DUMP_LAYER_TREE");
+    if flag_dump || is_irodeo_dump {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
+        let frame_n = N.fetch_add(1, Ordering::Relaxed);
+        let should_dump = if flag_dump {
+            frame_n % 600 == 0
+        } else {
+            frame_n % 180 == 60 && frame_n <= 2100
+        };
+        if should_dump {
             fn dump(env: &Environment, layer: id, depth: usize) {
                 let h = env.objc.borrow::<CALayerHostObject>(layer);
                 let delegate: id = h.delegate_for_debug();
@@ -556,8 +567,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             for &root in &window_layers {
                 dump(env, root, 0);
             }
-            for (i, t) in env.threads.iter().enumerate() {
-                log!("THREAD {} current={} {:?}", i, i == env.current_thread, t);
+            if flag_dump {
+                for (i, t) in env.threads.iter().enumerate() {
+                    log!("THREAD {} current={} {:?}", i, i == env.current_thread, t);
+                }
             }
         }
     }
