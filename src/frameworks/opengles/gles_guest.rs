@@ -3017,6 +3017,21 @@ fn glTexImage2D(
                 width, height, internalformat as u32, format, type_
             );
         }
+        static TEX_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+        let tex_diag_n = TEX_DIAG_COUNT.fetch_add(1, Ordering::Relaxed);
+        if tex_diag_n < 20 {
+            log!(
+                "[TEX-DIAG] glTexImage2D #{} {}x{} level={} internal=0x{:x} format=0x{:x} type=0x{:x} null={}",
+                tex_diag_n + 1,
+                width,
+                height,
+                level,
+                internalformat as u32,
+                format,
+                type_,
+                pixels.is_null()
+            );
+        }
 
         if trace_potatogold_render() {
             static COUNT: AtomicU32 = AtomicU32::new(0);
