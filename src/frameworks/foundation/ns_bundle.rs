@@ -1074,17 +1074,6 @@ fn localized_info_dictionary(env: &mut Environment, bundle: id) -> id {
 // MARK: - path_for_resource_helper
 // =========================================================================
 
-fn log_res_diag(env: &mut Environment, label: &str, name: id, ext: id, result: id) {
-    static RES_DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = RES_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if n < 120 {
-        let name_s = if name == nil { "nil".to_string() } else { ns_string::to_rust_string(env, name).into_owned() };
-        let ext_s = if ext == nil { "nil".to_string() } else { ns_string::to_rust_string(env, ext).into_owned() };
-        let res_s = if result == nil { "nil".to_string() } else { ns_string::to_rust_string(env, result).into_owned() };
-        log!("[RES-DIAG] #{} {} name={:?} ext={:?} -> {:?}", n + 1, label, name_s, ext_s, res_s);
-    }
-}
-
 fn path_for_resource_helper(
     env: &mut Environment,
     bundle: id,
@@ -1147,7 +1136,6 @@ fn path_for_resource_helper(
     let file_manager: id = msg_class![env; NSFileManager defaultManager];
     let file_exists: bool = msg![env; file_manager fileExistsAtPath:path];
     if file_exists {
-        log_res_diag(env, "hit", name, extension, path);
         return path;
     }
 
@@ -1206,9 +1194,7 @@ fn path_for_resource_helper(
                 .map(|e| format!("{}/{}", parent_str, e))
         });
         if let Some(full) = found {
-            let res = ns_string::from_rust_string(env, full);
-            log_res_diag(env, "ci", name, extension, res);
-            return res;
+            return ns_string::from_rust_string(env, full);
         }
     }
 
@@ -1225,6 +1211,50 @@ fn path_for_resource_helper(
         if !wanted.is_empty() {
             let root: id = msg![env; bundle resourcePath];
             let root_str = ns_string::to_rust_string(env, root);
+            // Pick the preferred resolution folder deterministically so apps
+            // that ship identical filenames in SD and HD subdirectories
+            // (e.g. OvenBreak 2's iphone_SD/ vs iphone_HD/ vs iphone_SD_Test/)
+            // do not flip scale across launches due to unsorted filesystem
+            // iteration order.
+            let prefer_hd = {
+                let family = env.device_family();
+                let machine = family.machine_name();
+                let is_hd_ipad = family.is_ipad() && !machine.starts_with("iPad1,");
+                let is_retina = env
+                    .window
+                    .as_ref()
+                    .map_or(false, |w| (w.screen_scale() as f32) >= 2.0);
+                is_hd_ipad || is_retina
+            };
+            let dir_rank = |name_lower: &str| -> u8 {
+                if name_lower.ends_with("_test") || name_lower == "test" {
+                    return 3;
+                }
+                let is_hd = name_lower == "iphone_hd"
+                    || name_lower == "ipad_hd"
+                    || name_lower.ends_with("_hd")
+                    || name_lower == "hd";
+                let is_sd = name_lower == "iphone_sd"
+                    || name_lower == "ipad_sd"
+                    || name_lower.ends_with("_sd")
+                    || name_lower == "sd";
+                if prefer_hd {
+                    if is_hd {
+                        0
+                    } else if is_sd {
+                        2
+                    } else {
+                        1
+                    }
+                } else if is_sd {
+                    0
+                } else if is_hd {
+                    2
+                } else {
+                    1
+                }
+            };
+
             let mut stack: Vec<String> = Vec::new();
             if !root_str.is_empty() {
                 stack.push(root_str.into_owned());
@@ -1250,20 +1280,30 @@ fn path_for_resource_helper(
                         )
                     })
                     .collect();
+                let mut files: Vec<String> = Vec::new();
+                let mut subdirs: Vec<(u8, String, String)> = Vec::new();
                 for (entry, is_dir) in entries {
-                    let full = format!("{}/{}", dir, entry);
+                    let lower = entry.to_lowercase();
                     if is_dir {
-                        stack.push(full);
-                    } else if entry.to_lowercase() == wanted {
-                        let res = ns_string::from_rust_string(env, full);
-                        log_res_diag(env, "dfs", name, extension, res);
-                        return res;
+                        let rank = dir_rank(&lower);
+                        subdirs.push((rank, lower, format!("{}/{}", dir, entry)));
+                    } else if lower == wanted {
+                        files.push(format!("{}/{}", dir, entry));
                     }
+                }
+                if !files.is_empty() {
+                    files.sort();
+                    return ns_string::from_rust_string(env, files.remove(0));
+                }
+                // LIFO stack: push lowest-priority dirs first so highest-priority
+                // (rank 0, then lexicographically smallest) are popped first.
+                subdirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (_, _, full) in subdirs {
+                    stack.push(full);
                 }
             }
         }
     }
-    log_res_diag(env, "miss", name, extension, nil);
     nil
 }
 
