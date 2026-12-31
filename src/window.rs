@@ -2057,10 +2057,7 @@ impl Window {
             return;
         }
         let now = Instant::now();
-        // poll roughly twice per frame to try to avoid missing frames sometimes
-        if now.duration_since(self.last_polled) < Duration::from_secs_f64(1.0 / 120.0) {
-            return;
-        }
+        // 120Hz polling cooldown removed for immediate touch responsiveness.
         self.last_poll_dt = now.duration_since(self.last_polled).as_secs_f32();
         self.last_polled = now;
 
