@@ -28,12 +28,15 @@
 pub(crate) enum LeafCall {
     /// Always safe to run inside the JIT.
     Always,
-
+    /// `pthread_mutex_lock`: only when the mutex can be taken immediately.
+    /// Otherwise the thread has to block, which needs the general path.
+    IfMutexAvailable,
 }
 
 /// Classify a host function by its mangled symbol name.
 pub(super) fn classify(symbol: &str) -> Option<LeafCall> {
     match symbol {
+        "_pthread_mutex_lock" => Some(LeafCall::IfMutexAvailable),
         // Threads
         "_pthread_mutex_unlock"
         | "_pthread_mutex_trylock"
