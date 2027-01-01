@@ -724,6 +724,18 @@ fn glSampleCoveragex(env: &mut Environment, value: GLclampx, invert: GLboolean) 
 fn glShadeModel(env: &mut Environment, mode: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.ShadeModel(mode) })
 }
+fn ovenbreak2_retina_factor(env: &Environment) -> GLsizei {
+    if env.bundle.bundle_identifier() == "com.devsisters.ovenbreakx"
+        && matches!(
+            env.window.as_ref().map(|w| w.device_family()),
+            Some(DeviceFamily::iPhone4)
+        )
+    {
+        2
+    } else {
+        1
+    }
+}
 fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: GLsizei) {
     {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -738,7 +750,27 @@ fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: 
             );
         }
     }
-    let factor = env.options.scale_hack.get() as GLsizei;
+    let thread = env.current_thread;
+    let apply_scale_hack = env
+        .framework_state
+        .opengles
+        .scale_hack_applies_to_viewport(thread);
+    let ob2_factor = if apply_scale_hack {
+        ovenbreak2_retina_factor(env)
+    } else {
+        1
+    };
+    let factor = env.options.scale_hack.get() as GLsizei * ob2_factor;
+    if ob2_factor > 1 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static OB2_SCISSOR_DIAG: AtomicBool = AtomicBool::new(false);
+        if !OB2_SCISSOR_DIAG.swap(true, Ordering::Relaxed) {
+            log!(
+                "[DIAG] OvenBreak 2 retina glScissor: ({}, {}, {}, {}) -> ({}, {}, {}, {})",
+                x, y, width, height, x * factor, y * factor, width * factor, height * factor
+            );
+        }
+    }
     let (x, y) = (x * factor, y * factor);
     let (width, height) = (width * factor, height * factor);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
@@ -831,8 +863,24 @@ fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height:
         .framework_state
         .opengles
         .scale_hack_applies_to_viewport(thread);
+    let ob2_factor = if apply_scale_hack && x == 0 && y == 0 && width == 480 && height == 320 {
+        ovenbreak2_retina_factor(env)
+    } else {
+        1
+    };
     let (x, y, width, height) = if apply_scale_hack {
-        (x * factor, y * factor, width * factor, height * factor)
+        let total = factor * ob2_factor;
+        if ob2_factor > 1 {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static OB2_VP_DIAG: AtomicBool = AtomicBool::new(false);
+            if !OB2_VP_DIAG.swap(true, Ordering::Relaxed) {
+                log!(
+                    "[DIAG] OvenBreak 2 retina glViewport: ({}, {}, {}, {}) -> ({}, {}, {}, {})",
+                    x, y, width, height, x * total, y * total, width * total, height * total
+                );
+            }
+        }
+        (x * total, y * total, width * total, height * total)
     } else {
         (x, y, width, height)
     };
