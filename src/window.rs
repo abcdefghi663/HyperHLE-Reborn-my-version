@@ -52,9 +52,14 @@ fn should_attempt_android_angle(gles_native: bool, angle_unavailable: bool) -> b
 #[cfg(any(target_os = "android", test))]
 fn angle_backend_unsafe_on_power_vr_bxm_8_256(description: &str) -> bool {
     let description = description.to_ascii_lowercase();
-    description.contains("angle")
-        && description.contains("vulkan")
-        && description.contains("bxm-8-256")
+    if !description.contains("angle") {
+        return false;
+    }
+    if description.contains("vulkan") && description.contains("bxm-8-256") {
+        return true;
+    }
+    // Disable ANGLE on Adreno 610 to use the native OpenGL ES driver (matches v1.6.0).
+    description.contains("adreno") && description.contains("610")
 }
 
 #[cfg(test)]
@@ -1373,8 +1378,12 @@ impl Window {
 
         #[cfg(target_os = "android")]
         if angle_backend_unsafe_on_power_vr_bxm_8_256(&window.gl_driver_description) {
+            log!(
+                "[DIAG] Disabling ANGLE in favor of native OpenGL ES driver: {}",
+                window.gl_driver_description
+            );
             return Err(format!(
-                "ANGLE's Vulkan backend is disabled for PowerVR BXM-8-256 after its startup crash: {}",
+                "ANGLE is disabled for this GPU in favor of the native OpenGL ES driver: {}",
                 window.gl_driver_description
             ));
         }
@@ -2240,24 +2249,6 @@ impl Window {
                 // SDL2 reports acceleration in units of m/s^2.
                 let gravity: f32 = 9.80665; // SDL_STANDARD_GRAVITY
                 let (x, y, z) = (x / gravity, y / gravity, z / gravity);
-                {
-                    use std::sync::atomic::{AtomicU32, Ordering};
-                    static ACCEL_N: AtomicU32 = AtomicU32::new(0);
-                    let n = ACCEL_N.fetch_add(1, Ordering::Relaxed);
-                    if n % 60 == 0 && n <= 600 {
-                        log!(
-                            "[ACCEL-DIAG] #{} orient={:?} raw=({:.3},{:.3},{:.3}) g=({:.3},{:.3},{:.3})",
-                            n,
-                            self.device_orientation,
-                            data[0],
-                            data[1],
-                            data[2],
-                            x,
-                            y,
-                            z
-                        );
-                    }
-                }
                 return accelerometer_compat_remap(x, y, z);
             }
         }
