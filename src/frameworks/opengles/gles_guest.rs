@@ -724,6 +724,18 @@ fn glSampleCoveragex(env: &mut Environment, value: GLclampx, invert: GLboolean) 
 fn glShadeModel(env: &mut Environment, mode: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.ShadeModel(mode) })
 }
+fn ovenbreak2_retina_factor(env: &Environment) -> GLsizei {
+    if env.bundle.bundle_identifier() == "com.devsisters.ovenbreakx"
+        && matches!(
+            env.window.as_ref().map(|w| w.device_family()),
+            Some(DeviceFamily::iPhone4)
+        )
+    {
+        2
+    } else {
+        1
+    }
+}
 fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: GLsizei) {
     {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -738,7 +750,27 @@ fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: 
             );
         }
     }
-    let factor = env.options.scale_hack.get() as GLsizei;
+    let thread = env.current_thread;
+    let apply_scale_hack = env
+        .framework_state
+        .opengles
+        .scale_hack_applies_to_viewport(thread);
+    let ob2_factor = if apply_scale_hack {
+        ovenbreak2_retina_factor(env)
+    } else {
+        1
+    };
+    let factor = env.options.scale_hack.get() as GLsizei * ob2_factor;
+    if ob2_factor > 1 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static OB2_SCISSOR_DIAG: AtomicBool = AtomicBool::new(false);
+        if !OB2_SCISSOR_DIAG.swap(true, Ordering::Relaxed) {
+            log!(
+                "[DIAG] OvenBreak 2 retina glScissor: ({}, {}, {}, {}) -> ({}, {}, {}, {})",
+                x, y, width, height, x * factor, y * factor, width * factor, height * factor
+            );
+        }
+    }
     let (x, y) = (x * factor, y * factor);
     let (width, height) = (width * factor, height * factor);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
@@ -798,13 +830,16 @@ fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height:
     }
 
     {
-        use std::sync::Mutex;
-        static LAST: Mutex<Option<(GLint, GLint, GLsizei, GLsizei)>> = Mutex::new(None);
-        let cur = (x, y, width, height);
-        let mut last = LAST.lock().unwrap();
-        if *last != Some(cur) {
-            *last = Some(cur);
-            log!("[SCALE-DIAG] glViewport({}, {}, {}, {})", x, y, width, height);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SEEN: AtomicBool = AtomicBool::new(false);
+        if !SEEN.swap(true, Ordering::Relaxed) {
+            log!(
+                "First glViewport({}, {}, {}, {}) [this log will only be shown once]",
+                x,
+                y,
+                width,
+                height
+            );
         }
     }
     let factor = env.options.scale_hack.get() as GLsizei;
@@ -828,8 +863,24 @@ fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height:
         .framework_state
         .opengles
         .scale_hack_applies_to_viewport(thread);
+    let ob2_factor = if apply_scale_hack && x == 0 && y == 0 && width == 480 && height == 320 {
+        ovenbreak2_retina_factor(env)
+    } else {
+        1
+    };
     let (x, y, width, height) = if apply_scale_hack {
-        (x * factor, y * factor, width * factor, height * factor)
+        let total = factor * ob2_factor;
+        if ob2_factor > 1 {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static OB2_VP_DIAG: AtomicBool = AtomicBool::new(false);
+            if !OB2_VP_DIAG.swap(true, Ordering::Relaxed) {
+                log!(
+                    "[DIAG] OvenBreak 2 retina glViewport: ({}, {}, {}, {}) -> ({}, {}, {}, {})",
+                    x, y, width, height, x * total, y * total, width * total, height * total
+                );
+            }
+        }
+        (x * total, y * total, width * total, height * total)
     } else {
         (x, y, width, height)
     };
@@ -3017,21 +3068,6 @@ fn glTexImage2D(
                 width, height, internalformat as u32, format, type_
             );
         }
-        static TEX_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
-        let tex_diag_n = TEX_DIAG_COUNT.fetch_add(1, Ordering::Relaxed);
-        if tex_diag_n < 20 {
-            log!(
-                "[TEX-DIAG] glTexImage2D #{} {}x{} level={} internal=0x{:x} format=0x{:x} type=0x{:x} null={}",
-                tex_diag_n + 1,
-                width,
-                height,
-                level,
-                internalformat as u32,
-                format,
-                type_,
-                pixels.is_null()
-            );
-        }
 
         if trace_potatogold_render() {
             static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -4178,7 +4214,7 @@ fn glUniformMatrix4fv(
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let n = (count as usize) * 16;
         let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
-        if location >= 0 {
+        if crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") && location >= 0 {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if seen < 8 {
