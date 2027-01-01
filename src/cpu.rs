@@ -12,6 +12,7 @@
 // KlugKlugTG was here!
 use crate::abi::GuestFunction;
 use crate::mem::{ConstPtr, GuestUSize, Mem, MutPtr, Ptr, SafeRead, SafeWrite};
+use crate::Environment;
 
 // Import functions from C++
 use touchHLE_dynarmic_wrapper::*;
@@ -103,8 +104,19 @@ extern "C" fn touchHLE_cpu_write_u64(mem: *mut touchHLE_Mem, addr: VAddr, value:
     touchHLE_cpu_write_impl(mem, addr, value)
 }
 
+/// Called by the wrapper for each SVC while [Cpu::run_with_leaf_calls] runs.
+#[no_mangle]
+extern "C" fn touchHLE_cpu_try_leaf_call(env: *mut std::ffi::c_void, svc: u32) -> bool {
+    // SAFETY: see [Cpu::run_with_leaf_calls].
+    let env = unsafe { &mut *(env as *mut Environment) };
+    env.try_leaf_call(svc)
+}
+
 pub struct Cpu {
     dynarmic_wrapper: *mut touchHLE_DynarmicWrapper,
+    // Dynarmic stores both arrays inline in its heap-allocated JIT state.
+    regs: *mut [u32; 16],
+    extregs: *mut [u32; 64],
     /// Copy of the direct memory access pointer used to check it has not
     /// changed. If this is null, direct memory access is not in use.
     direct_memory_access_ptr: *const std::ffi::c_void,
@@ -180,38 +192,34 @@ impl Cpu {
         let dynarmic_wrapper = unsafe {
             touchHLE_DynarmicWrapper_new(direct_memory_access_ptr, null_page_count, fastmem_enabled)
         };
+        let (regs, extregs) = unsafe {
+            (
+                touchHLE_DynarmicWrapper_regs_mut(dynarmic_wrapper).cast(),
+                touchHLE_DynarmicWrapper_extregs_mut(dynarmic_wrapper).cast(),
+            )
+        };
         Cpu {
             dynarmic_wrapper,
+            regs,
+            extregs,
             direct_memory_access_ptr,
         }
     }
 
     pub fn regs(&self) -> &[u32; 16] {
-        unsafe {
-            let ptr = touchHLE_DynarmicWrapper_regs_const(self.dynarmic_wrapper);
-            &*(ptr as *const [u32; 16])
-        }
+        unsafe { &*self.regs }
     }
     pub fn regs_mut(&mut self) -> &mut [u32; 16] {
-        unsafe {
-            let ptr = touchHLE_DynarmicWrapper_regs_mut(self.dynarmic_wrapper);
-            &mut *(ptr as *mut [u32; 16])
-        }
+        unsafe { &mut *self.regs }
     }
 
     /// The VFP/Advanced SIMD register file, as 32 64-bit D registers (each
     /// stored as its low word followed by its high word).
     pub fn extregs(&self) -> &[u32; 64] {
-        unsafe {
-            let ptr = touchHLE_DynarmicWrapper_extregs_const(self.dynarmic_wrapper);
-            &*(ptr as *const [u32; 64])
-        }
+        unsafe { &*self.extregs }
     }
     pub fn extregs_mut(&mut self) -> &mut [u32; 64] {
-        unsafe {
-            let ptr = touchHLE_DynarmicWrapper_extregs_mut(self.dynarmic_wrapper);
-            &mut *(ptr as *mut [u32; 64])
-        }
+        unsafe { &mut *self.extregs }
     }
 
     /// Dump the registers of the current cpu to the log output.
@@ -335,18 +343,42 @@ impl Cpu {
     /// something else happened which requires attention from the host.
     #[must_use]
     pub fn run_or_step(&mut self, mem: &mut Mem, ticks: Option<&mut u64>) -> CpuState {
-        // See ::new() for why this is done.
-        if !self.direct_memory_access_ptr.is_null() {
-            assert!(self.direct_memory_access_ptr == unsafe { mem.direct_memory_access_ptr() });
-        }
-
-        let res = unsafe {
+        self.check_direct_memory_access(mem);
+        Self::result_to_state(unsafe {
             touchHLE_DynarmicWrapper_run_or_step(
                 self.dynarmic_wrapper,
                 mem as *mut Mem as *mut touchHLE_Mem,
                 ticks,
+                std::ptr::null_mut(),
             )
-        };
+        })
+    }
+
+    /// Like [Self::run_or_step] for `env.cpu`, `env.mem` and `ticks`, but some
+    /// host calls are handled by [Environment::try_leaf_call] while the JIT
+    /// keeps running.
+    #[must_use]
+    pub fn run_with_leaf_calls(env: &mut Environment, ticks: &mut u64) -> CpuState {
+        env.cpu.check_direct_memory_access(&mut env.mem);
+        let dynarmic_wrapper = env.cpu.dynarmic_wrapper;
+        let mem: *mut Mem = &mut *env.mem;
+        Self::result_to_state(unsafe {
+            touchHLE_DynarmicWrapper_run_or_step(
+                dynarmic_wrapper,
+                mem as *mut touchHLE_Mem,
+                Some(ticks),
+                env as *mut Environment as *mut std::ffi::c_void,
+            )
+        })
+    }
+
+    fn check_direct_memory_access(&self, mem: &mut Mem) {
+        if !self.direct_memory_access_ptr.is_null() {
+            assert!(self.direct_memory_access_ptr == unsafe { mem.direct_memory_access_ptr() });
+        }
+    }
+
+    fn result_to_state(res: i32) -> CpuState {
         match res {
             -1 => CpuState::Normal,
             -2 => CpuState::Error(CpuError::MemoryError),
