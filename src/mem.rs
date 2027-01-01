@@ -472,7 +472,7 @@ impl Mem {
             bytes,
             null_segment_size: 0,
             allocator,
-            zero_memory_on_free: true,
+            zero_memory_on_free: false,
             null_page,
         }
     }
@@ -1119,7 +1119,7 @@ impl Mem {
     /// Allocate `size` bytes.
     pub fn alloc(&mut self, size: GuestUSize) -> MutVoidPtr {
         let ptr = Ptr::from_bits(self.allocator.alloc(size));
-        if !self.zero_memory_on_free {
+        if !self.zero_memory_on_free && !ptr.is_null() {
             self.bytes_at_mut(ptr.cast(), size).fill(0);
         }
 
@@ -1130,7 +1130,10 @@ impl Mem {
     /// Allocate `size` bytes initialized to 0.
     pub fn calloc(&mut self, size: GuestUSize) -> MutVoidPtr {
         let ptr = self.alloc(size);
-        self.bytes_at_mut(ptr.cast(), size).fill(0);
+        // Otherwise alloc() has just cleared it.
+        if self.zero_memory_on_free && !ptr.is_null() {
+            self.bytes_at_mut(ptr.cast(), size).fill(0);
+        }
         ptr
     }
 
@@ -1184,11 +1187,9 @@ impl Mem {
             .allocator
             .grow_in_place(old_ptr.to_bits(), old_size, size)
         {
-            // Mirror `alloc`: memory is only pre-zeroed when the allocator
-            // is configured to hand out zeroed memory; zero just the tail.
-            if self.zero_memory_on_free {
-                self.bytes_at_mut(old_ptr.cast(), grown_size)[old_size as usize..].fill(0);
-            }
+            // Zero just the newly grown tail (reused freed memory is no
+            // longer pre-zeroed when `zero_memory_on_free` is false).
+            self.bytes_at_mut(old_ptr.cast(), grown_size)[old_size as usize..].fill(0);
             log_dbg!(
                 "Reallocated in place {:?} ({:#x} -> {:#x} bytes)",
                 old_ptr,
