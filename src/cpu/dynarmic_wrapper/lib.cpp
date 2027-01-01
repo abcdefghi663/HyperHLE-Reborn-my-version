@@ -3,8 +3,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <exception>
 
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
@@ -26,6 +29,9 @@ bool touchHLE_cpu_write_u8(touchHLE_Mem *mem, VAddr addr, std::uint8_t value);
 bool touchHLE_cpu_write_u16(touchHLE_Mem *mem, VAddr addr, std::uint16_t value);
 bool touchHLE_cpu_write_u32(touchHLE_Mem *mem, VAddr addr, std::uint32_t value);
 bool touchHLE_cpu_write_u64(touchHLE_Mem *mem, VAddr addr, std::uint64_t value);
+// Try to serve a host call without leaving the JIT. Returns false if the call
+// needs the general path. The guest registers may be read and written.
+bool touchHLE_cpu_try_leaf_call(void *host_env, std::uint32_t svc);
 struct touchHLE_DynarmicContext {
   std::array<std::uint32_t, 16> regs;
   std::array<std::uint32_t, 64> extregs;
@@ -44,6 +50,29 @@ public:
   touchHLE_Mem *mem = nullptr;
   std::uint64_t ticks_remaining;
   uint32_t halting_svc;
+  // Passed to touchHLE_cpu_try_leaf_call(). Null when that is disabled.
+  void *host_env = nullptr;
+  // The dynarmic page table, when direct memory access is in use.
+  const std::array<std::uint8_t *, Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES>
+      *page_table = nullptr;
+
+  std::uint8_t *direct_ptr(VAddr vaddr, size_t size, size_t alignment = 0) {
+    if (page_table == nullptr) {
+      return nullptr;
+    }
+    const size_t offset_in_page = vaddr & 0xFFF;
+    if (offset_in_page > 0x1000 - size) {
+      return nullptr;
+    }
+    if (alignment != 0 && (vaddr & (alignment - 1)) != 0) {
+      return nullptr;
+    }
+    std::uint8_t *entry = (*page_table)[vaddr >> 12];
+    if (entry == nullptr) {
+      return nullptr;
+    }
+    return entry + vaddr;
+  }
   // Start address of the instruction that most recently raised an
   // UndefinedInstruction/Breakpoint exception. Dynarmic's RaiseException()
   // leaves the guest PC pointing *after* the faulting instruction (start +
@@ -55,6 +84,9 @@ public:
 
 private:
   std::uint8_t MemoryRead8(VAddr vaddr) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 1)) {
+      return *ptr;
+    }
     bool error;
     auto value = touchHLE_cpu_read_u8(mem, vaddr, &error);
     if (error) {
@@ -63,6 +95,11 @@ private:
     return value;
   }
   std::uint16_t MemoryRead16(VAddr vaddr) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 2)) {
+      std::uint16_t value;
+      std::memcpy(&value, ptr, 2);
+      return value;
+    }
     bool error;
     auto value = touchHLE_cpu_read_u16(mem, vaddr, &error);
     if (error) {
@@ -71,6 +108,11 @@ private:
     return value;
   }
   std::uint32_t MemoryRead32(VAddr vaddr) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 4)) {
+      std::uint32_t value;
+      std::memcpy(&value, ptr, 4);
+      return value;
+    }
     bool error;
     auto value = touchHLE_cpu_read_u32(mem, vaddr, &error);
     if (error) {
@@ -79,6 +121,11 @@ private:
     return value;
   }
   std::uint64_t MemoryRead64(VAddr vaddr) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 8)) {
+      std::uint64_t value;
+      std::memcpy(&value, ptr, 8);
+      return value;
+    }
     bool error;
     auto value = touchHLE_cpu_read_u64(mem, vaddr, &error);
     if (error) {
@@ -88,6 +135,11 @@ private:
   }
 
   std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 4, 4)) {
+      std::uint32_t value;
+      std::memcpy(&value, ptr, 4);
+      return value;
+    }
     bool error;
     auto value = touchHLE_cpu_read_u32(mem, vaddr, &error);
     if (error) {
@@ -98,21 +150,37 @@ private:
   }
 
   void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 1)) {
+      *ptr = value;
+      return;
+    }
     if (touchHLE_cpu_write_u8(mem, vaddr, value)) {
       cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
     }
   }
   void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 2)) {
+      std::memcpy(ptr, &value, 2);
+      return;
+    }
     if (touchHLE_cpu_write_u16(mem, vaddr, value)) {
       cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
     }
   }
   void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 4)) {
+      std::memcpy(ptr, &value, 4);
+      return;
+    }
     if (touchHLE_cpu_write_u32(mem, vaddr, value)) {
       cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
     }
   }
   void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
+    if (std::uint8_t *ptr = direct_ptr(vaddr, 8)) {
+      std::memcpy(ptr, &value, 8);
+      return;
+    }
     if (touchHLE_cpu_write_u64(mem, vaddr, value)) {
       cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
     }
@@ -120,6 +188,18 @@ private:
 
   bool MemoryWriteExclusive8(VAddr addr, std::uint8_t value,
                              std::uint8_t expected) override {
+    if (std::uint8_t *ptr = direct_ptr(addr, 1, 1)) {
+      std::uint8_t old = expected;
+#if defined(_MSC_VER) && !defined(__clang__)
+      return _InterlockedCompareExchange8(
+                 reinterpret_cast<volatile char *>(ptr),
+                 static_cast<char>(value),
+                 static_cast<char>(expected)) == static_cast<char>(expected);
+#else
+      return __atomic_compare_exchange_n(ptr, &old, value, false,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+    }
     if (MemoryRead8(addr) != expected) {
       return false;
     }
@@ -128,6 +208,19 @@ private:
   }
   bool MemoryWriteExclusive16(VAddr addr, std::uint16_t value,
                               std::uint16_t expected) override {
+    if (std::uint8_t *ptr = direct_ptr(addr, 2, 2)) {
+      std::uint16_t old = expected;
+#if defined(_MSC_VER) && !defined(__clang__)
+      return _InterlockedCompareExchange16(
+                 reinterpret_cast<volatile short *>(ptr),
+                 static_cast<short>(value),
+                 static_cast<short>(expected)) == static_cast<short>(expected);
+#else
+      return __atomic_compare_exchange_n(
+          reinterpret_cast<std::uint16_t *>(ptr), &old, value, false,
+          __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+    }
     if (MemoryRead16(addr) != expected) {
       return false;
     }
@@ -136,6 +229,18 @@ private:
   }
   bool MemoryWriteExclusive32(VAddr addr, std::uint32_t value,
                               std::uint32_t expected) override {
+    if (std::uint8_t *ptr = direct_ptr(addr, 4, 4)) {
+      std::uint32_t old = expected;
+#if defined(_MSC_VER) && !defined(__clang__)
+      return _InterlockedCompareExchange(
+                 reinterpret_cast<volatile long *>(ptr), static_cast<long>(value),
+                 static_cast<long>(expected)) == static_cast<long>(expected);
+#else
+      return __atomic_compare_exchange_n(
+          reinterpret_cast<std::uint32_t *>(ptr), &old, value, false,
+          __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+    }
     if (MemoryRead32(addr) != expected) {
       return false;
     }
@@ -144,6 +249,19 @@ private:
   }
   bool MemoryWriteExclusive64(VAddr addr, std::uint64_t value,
                               std::uint64_t expected) override {
+    if (std::uint8_t *ptr = direct_ptr(addr, 8, 8)) {
+      std::uint64_t old = expected;
+#if defined(_MSC_VER) && !defined(__clang__)
+      return _InterlockedCompareExchange64(
+                 reinterpret_cast<volatile __int64 *>(ptr),
+                 static_cast<__int64>(value), static_cast<__int64>(expected)) ==
+             static_cast<__int64>(expected);
+#else
+      return __atomic_compare_exchange_n(
+          reinterpret_cast<std::uint64_t *>(ptr), &old, value, false,
+          __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+    }
     if (MemoryRead64(addr) != expected) {
       return false;
     }
@@ -154,7 +272,26 @@ private:
   void InterpreterFallback(std::uint32_t, size_t) override {
     abort(); // TODO
   }
+  bool try_leaf_call(std::uint32_t svc) {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    std::uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (fpcr != 0) {
+      __asm__ volatile("msr fpcr, %0" : : "r"(std::uint64_t{0}));
+    }
+    const bool done = touchHLE_cpu_try_leaf_call(host_env, svc);
+    if (fpcr != 0) {
+      __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    }
+    return done;
+#else
+    return touchHLE_cpu_try_leaf_call(host_env, svc);
+#endif
+  }
   void CallSVC(std::uint32_t svc) override {
+    if (host_env != nullptr && try_leaf_call(svc)) {
+      return;
+    }
     halting_svc = svc;
     cpu->HaltExecution(HaltReasonSvc);
   }
@@ -347,9 +484,12 @@ public:
       }
       user_config.page_table = &page_table;
       user_config.absolute_offset_page_table = true;
+      env.page_table = &page_table;
+      user_config.always_little_endian = true;
       if (fastmem_enabled) {
         user_config.fastmem_pointer =
             reinterpret_cast<std::uintptr_t>(direct_memory_access_ptr);
+        user_config.fastmem_exclusive_access = true;
       }
     }
     cpu = std::make_unique<Dynarmic::A32::Jit>(user_config);
@@ -384,8 +524,10 @@ public:
     *context = tmp;
   }
 
-  std::int32_t run_or_step(touchHLE_Mem *mem, std::uint64_t *ticks) {
+  std::int32_t run_or_step(touchHLE_Mem *mem, std::uint64_t *ticks,
+                           void *host_env) {
     env.mem = mem;
+    env.host_env = host_env;
     Dynarmic::HaltReason hr;
     if (ticks) {
       env.ticks_remaining = *ticks;
@@ -480,8 +622,28 @@ void touchHLE_DynarmicWrapper_invalidate_cache_range(DynarmicWrapper *cpu,
 
 std::int32_t touchHLE_DynarmicWrapper_run_or_step(DynarmicWrapper *cpu,
                                                   touchHLE_Mem *mem,
-                                                  std::uint64_t *ticks) {
-  return cpu->run_or_step(mem, ticks);
+                                                  std::uint64_t *ticks,
+                                                  void *host_env) {
+  static std::atomic_bool reported = false;
+  try {
+    return cpu->run_or_step(mem, ticks, host_env);
+  } catch (const std::exception &e) {
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr,
+                   "touchHLE: dynarmic raised while compiling guest code: %s\n",
+                   e.what());
+      std::fflush(stderr);
+    }
+    return -3; // UndefinedInstruction
+  } catch (...) {
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr,
+                   "touchHLE: dynarmic raised an unknown exception while "
+                   "compiling guest code\n");
+      std::fflush(stderr);
+    }
+    return -3; // UndefinedInstruction
+  }
 }
 }
 
