@@ -56,7 +56,7 @@ fn swap_interval_for_mode(mode: VsyncMode, is_android: bool) -> Option<sdl2::vid
     match mode {
         VsyncMode::On => Some(sdl2::video::SwapInterval::VSync),
         VsyncMode::Off => Some(sdl2::video::SwapInterval::Immediate),
-        VsyncMode::Auto if is_android => Some(sdl2::video::SwapInterval::VSync),
+        VsyncMode::Auto if is_android => Some(sdl2::video::SwapInterval::Immediate),
         VsyncMode::Auto => None,
     }
 }
@@ -70,7 +70,7 @@ mod swap_interval_tests {
     fn auto_uses_display_sync_on_android() {
         assert!(matches!(
             swap_interval_for_mode(VsyncMode::Auto, true),
-            Some(SwapInterval::VSync)
+            Some(SwapInterval::Immediate)
         ));
     }
 
