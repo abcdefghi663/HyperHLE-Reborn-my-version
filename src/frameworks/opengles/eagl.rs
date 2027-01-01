@@ -38,6 +38,8 @@ struct EaglPresentOptions {
     trace_gl_errors: bool,
     present_mode: PresentMode,
     present_finish: bool,
+    /// Renderbuffer size already queried in `presentRenderbuffer:`.
+    known_rb_size: Option<(GLsizei, GLsizei)>,
     /// The framebuffer that draws to the window. This is 0 everywhere except
     /// iOS, where SDL2 renders the window through a framebuffer object of its
     /// own (see `EAGLContextHostObject::drawable_framebuffer`).
@@ -1218,6 +1220,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 trace_gl_errors: env.options.trace_gl_errors,
                 present_mode: env.options.present_mode,
                 present_finish: env.options.present_finish,
+                known_rb_size: if rb_w > 0 && rb_h > 0 { Some((rb_w, rb_h)) } else { None },
                 window_framebuffer: env
                     .objc
                     .borrow::<EAGLContextHostObject>(this)
@@ -2169,6 +2172,9 @@ thread_local! {
     // 1.1 present path.
     static PRESENT_ES1_REJECTED_CAPS: std::cell::Cell<Option<RejectedCaps>> =
         const { std::cell::Cell::new(None) };
+    // (framebuffer, renderbuffer) already verified as FRAMEBUFFER_COMPLETE_OES.
+    static PRESENT_ES1_VERIFIED_FBO: std::cell::Cell<Option<(GLuint, GLuint)>> =
+        const { std::cell::Cell::new(None) };
     /// GL object names are context-local unless contexts share a sharegroup.
     /// Keep every presenter cache tied to the EAGLContext host object so a game
     /// switching contexts cannot use another context's program/FBO/texture.
@@ -2192,6 +2198,7 @@ fn invalidate_present_cache_for_context(context_token: usize) {
         PRESENT_TEXTURE_SIZE.with(|cell| cell.set(None));
         PRESENT_ES1_TEXTURE.with(|cell| cell.set(None));
         PRESENT_ES1_REJECTED_CAPS.with(|cell| cell.set(None));
+        PRESENT_ES1_VERIFIED_FBO.with(|cell| cell.set(None));
         log!("EAGL presenter: invalidated cached GL objects after EAGL context switch");
     }
 }
@@ -2787,7 +2794,9 @@ unsafe fn present_renderbuffer(
     // draw to the default framebuffer via a textured quad, which can be
     // rotated, scaled or letterboxed as appropriate.
 
-    let (width, height) = get_renderbuffer_size(gles);
+    let (width, height) = options
+        .known_rb_size
+        .unwrap_or_else(|| get_renderbuffer_size(gles));
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2882,10 +2891,19 @@ unsafe fn present_renderbuffer(
             gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES,
             &mut attached,
         );
-        (
-            attached as GLuint,
-            gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES),
-        )
+        let attached_rb = attached as GLuint;
+        let status = if attached_rb == renderbuffer
+            && PRESENT_ES1_VERIFIED_FBO.with(|c| c.get()) == Some((old_framebuffer, renderbuffer))
+        {
+            gles11::FRAMEBUFFER_COMPLETE_OES
+        } else {
+            let status = gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES);
+            if attached_rb == renderbuffer && status == gles11::FRAMEBUFFER_COMPLETE_OES {
+                PRESENT_ES1_VERIFIED_FBO.with(|c| c.set(Some((old_framebuffer, renderbuffer))));
+            }
+            status
+        };
+        (attached_rb, status)
     } else {
         (0, gles11::FRAMEBUFFER_COMPLETE_OES)
     };
@@ -2998,7 +3016,6 @@ unsafe fn present_renderbuffer(
     // "Geometry Dash glitched frame" symptom). Disable the test for the
     // copy; the generic caps save/restore loop below puts the enable flag
     // back for the guest after the present quad.
-    let old_scissor_box: [GLint; 4] = get_ints(gles, gles11::SCISSOR_BOX);
     gles.Disable(gles11::SCISSOR_TEST);
     // Same story for the pack alignment: glCopyTex(Sub)Image2D reads rows
     // with GL_PACK_ALIGNMENT, and a guest that uploaded odd-stride data
@@ -3006,7 +3023,9 @@ unsafe fn present_renderbuffer(
     // presented image. RGBA8 rows are always 4-byte aligned, so alignment
     // 1 is always valid here and never changes the image.
     let old_pack_alignment: GLint = get_int(gles, gles11::PACK_ALIGNMENT);
-    gles.PixelStorei(gles11::PACK_ALIGNMENT, 1);
+    if old_pack_alignment != 1 {
+        gles.PixelStorei(gles11::PACK_ALIGNMENT, 1);
+    }
     if storage_valid {
         // Steady state: copy into the preallocated storage without
         // redefining it.
@@ -3047,13 +3066,9 @@ unsafe fn present_renderbuffer(
     // scissor box is restored too so a guest that reads pixels itself
     // (screenshots) is unaffected. The scissor TEST stays disabled until
     // the generic caps restore loop re-enables it after the present quad.
-    gles.PixelStorei(gles11::PACK_ALIGNMENT, old_pack_alignment);
-    gles.Scissor(
-        old_scissor_box[0],
-        old_scissor_box[1],
-        old_scissor_box[2],
-        old_scissor_box[3],
-    );
+    if old_pack_alignment != 1 {
+        gles.PixelStorei(gles11::PACK_ALIGNMENT, old_pack_alignment);
+    }
     // Black-frame detector, part 1: sample the source while the framebuffer
     // we copied from is still bound.
     let probe_source_max = if probe_active {
@@ -3303,7 +3318,9 @@ unsafe fn present_renderbuffer(
         let mut old_arrays = [gles11::FALSE; gles1_on_gl2::ARRAYS.len()];
         for (is_enabled, info) in old_arrays.iter_mut().zip(gles1_on_gl2::ARRAYS.iter()) {
             gles.GetBooleanv(info.name, is_enabled);
-            gles.DisableClientState(info.name);
+            if *is_enabled != gles11::FALSE {
+                gles.DisableClientState(info.name);
+            }
         }
         old_arrays
     };
@@ -3547,12 +3564,9 @@ unsafe fn present_renderbuffer(
 
     // Restore all the state saved before rendering
     for (&is_enabled, info) in old_arrays.iter().zip(gles1_on_gl2::ARRAYS.iter()) {
-        // Any non-zero GLboolean counts as enabled: a driver answering a
-        // query with garbage must not be able to panic the emulator here.
+        // Only re-enable arrays that were enabled and disabled above.
         if is_enabled != gles11::FALSE {
             gles.EnableClientState(info.name);
-        } else {
-            gles.DisableClientState(info.name);
         }
     }
     for (&saved, &name) in old_capabilities
@@ -3570,8 +3584,6 @@ unsafe fn present_renderbuffer(
         };
         if is_enabled != gles11::FALSE {
             gles.Enable(name);
-        } else {
-            gles.Disable(name);
         }
     }
     for mode in [gles11::MODELVIEW, gles11::PROJECTION, gles11::TEXTURE] {
