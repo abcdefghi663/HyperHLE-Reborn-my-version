@@ -231,7 +231,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if is_bundle_asset {
         let hit = {
             let state = State::get_mut(env);
-            if let Some(entry) = state.decoded_file_cache.get_mut(&path_str) {
+            if let Some(entry) = state.decoded_file_cache.get_mut(path_str.as_ref()) {
                 state.file_cache_clock = state.file_cache_clock.wrapping_add(1);
                 entry.last_used = state.file_cache_clock;
                 Some((entry.cg_image, entry.scale))
@@ -346,7 +346,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             let clock = state.file_cache_clock;
             state.file_cache_bytes = state.file_cache_bytes.saturating_add(approx_bytes);
             let prev = state.decoded_file_cache.insert(
-                path_str,
+                path_str.into_owned(),
                 CachedFileImage {
                     cg_image: cg,
                     scale,
