@@ -2967,16 +2967,11 @@ unsafe fn present_renderbuffer(
     // drain as the default on native ES 1.1 backends (it was unconditional
     // before the GPU-present rework); on ES 2.0 shader backends the resolve
     // is reliable, so it stays opt-in there.
-    let native_es1 = gles.is_native_es1();
-    let finish_before_copy = options.present_finish
-        || (native_es1 && !crate::env_flag_cached!("TOUCHHLE_NO_PRESENT_FINISH"));
-    if finish_before_copy && !options.present_finish {
-        log_once!(
-            "EAGL presenter: native ES1.1 backend - forcing glFinish before the \
-             renderbuffer copy (tile-resolve safety for 2D alpha-blended games; \
-             opt out with TOUCHHLE_NO_PRESENT_FINISH=1)."
-        );
-    }
+    // custom-1.2.5: Skip forced glFinish() on native ES 1.1 direct present so
+    // CPU does not stall waiting for GPU tile resolve every frame (reduces
+    // touch latency on low-res and keeps iPhone 4 fast). Opt back in with
+    // --present-finish / TOUCHHLE_PRESENT_FINISH=1 if any 2D frame glitches.
+    let finish_before_copy = options.present_finish;
     if finish_before_copy {
         gles.Finish();
     }
