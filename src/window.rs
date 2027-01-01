@@ -1396,7 +1396,7 @@ impl Window {
             crate::options::VsyncMode::Off => Some(sdl2::video::SwapInterval::Immediate),
             crate::options::VsyncMode::Auto => {
                 if env::consts::OS == "android" {
-                    Some(sdl2::video::SwapInterval::VSync)
+                    Some(sdl2::video::SwapInterval::Immediate)
                 } else {
                     None
                 }
@@ -1500,13 +1500,6 @@ impl Window {
             log!("Warning: poll_for_events called off main stack, skipping");
             return;
         }
-        // Throttle SDL event polling to ~120 Hz (matches 1.6.0); polling on
-        // every run-loop iteration wastes measurable CPU time on Android.
-        let now = Instant::now();
-        if now.duration_since(self.last_polled) < Duration::from_secs_f64(1.0 / 120.0) {
-            return;
-        }
-        self.last_polled = now;
         
 
         fn transform_input_coords(
