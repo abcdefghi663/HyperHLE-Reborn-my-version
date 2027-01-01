@@ -3649,6 +3649,12 @@ impl Environment {
         };
         match leaf {
             LeafCall::Always => {}
+            LeafCall::IfMutexAvailable => {
+                let mutex = Ptr::from_bits(self.cpu.regs()[0]);
+                if !libc::pthread::mutex::can_lock_without_blocking(self, mutex) {
+                    return false;
+                }
+            }
         }
 
         // A successful host call is real forward progress, see
