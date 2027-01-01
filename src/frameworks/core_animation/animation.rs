@@ -262,7 +262,7 @@ impl State {
                         static OP_DIAG: AtomicUsize = AtomicUsize::new(0);
                         if OP_DIAG.load(Ordering::Relaxed) < 40 {
                             OP_DIAG.fetch_add(1, Ordering::Relaxed);
-                            log!(
+                            log_dbg!(
                                 "[ANIM-DIAG] opacity layer={:?} from={:.3} by={:.3} t={:.3} cur_rep={:.3}/{:.3} fill={} -> {:.3}",
                                 layer,
                                 from_value,
