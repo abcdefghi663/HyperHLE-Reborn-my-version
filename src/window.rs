@@ -2614,6 +2614,35 @@ impl Window {
     /// presented.
     
     pub fn swap_window(&mut self) {
+        // 57 FPS 프레임 간격 제한 테스트 코드
+        thread_local! {
+            static LAST_SWAP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        }
+        const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_640); // ~57 FPS
+        LAST_SWAP.with(|last| {
+            let now = Instant::now();
+            if let Some(prev) = last.get() {
+                let elapsed = now.duration_since(prev);
+                if elapsed < TARGET_FRAME_TIME {
+                    std::thread::sleep(TARGET_FRAME_TIME - elapsed);
+                }
+            }
+            last.set(Some(Instant::now()));
+        });
+
+        
+
+        if let Some(gl_ins) = self.internal_gl_ins.as_mut() {
+          let mut gl_ctx = unsafe {
+              gl_ins.make_current_unchecked_for_window(
+                  &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.0).unwrap(),
+                  &mut |s| self.video_ctx.gl_get_proc_address(s) as *const _,
+              )
+          };
+          unsafe {
+              gl_ctx.Flush();
+          }
+}
         self.window.gl_swap_window();
         self.perf_hints.frame_presented();
         
