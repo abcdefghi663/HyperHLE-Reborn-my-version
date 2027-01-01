@@ -22,10 +22,23 @@ use crate::Environment;
 use std::collections::HashMap;
 
 const CACHE_SIZE: usize = 60;
+const MAX_FILE_CACHE_ENTRIES: usize = 64;
+const MAX_FILE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_SINGLE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+struct CachedFileImage {
+    cg_image: CGImageRef,
+    scale: CGFloat,
+    approx_bytes: usize,
+    last_used: u64,
+}
 
 #[derive(Default)]
 pub struct State {
     cached_images: HashMap<String, id>,
+    decoded_file_cache: HashMap<String, CachedFileImage>,
+    file_cache_bytes: usize,
+    file_cache_clock: u64,
 }
 
 impl State {
@@ -213,6 +226,37 @@ pub const CLASSES: ClassExports = objc_classes! {
         return this;
     }
     let path_str = ns_string::to_rust_string(env, path);
+    let lower_path = path_str.to_ascii_lowercase();
+    let is_bundle_asset = lower_path.contains(".app/");
+    if is_bundle_asset {
+        let hit = {
+            let state = State::get_mut(env);
+            if let Some(entry) = state.decoded_file_cache.get_mut(&path_str) {
+                state.file_cache_clock = state.file_cache_clock.wrapping_add(1);
+                entry.last_used = state.file_cache_clock;
+                Some((entry.cg_image, entry.scale))
+            } else {
+                None
+            }
+        };
+        if let Some((cached_cg, cached_scale)) = hit {
+            static UIIMG_DIAG_HIT_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let n = UIIMG_DIAG_HIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 60 {
+                log!(
+                    "[UIIMG-DIAG] hit#{} path={:?} cached=true",
+                    n + 1,
+                    path_str
+                );
+            }
+            CGImageRetain(env, cached_cg);
+            let host = env.objc.borrow_mut::<UIImageHostObject>(this);
+            host.cg_image = cached_cg;
+            host.scale = cached_scale;
+            return this;
+        }
+    }
     let bytes = env.fs.read(GuestPath::new(&path_str));
     {
         static UIIMG_DIAG_COUNT: std::sync::atomic::AtomicU32 =
@@ -227,7 +271,6 @@ pub const CLASSES: ClassExports = objc_classes! {
             );
         }
     }
-    let lower_path = path_str.to_ascii_lowercase();
     if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES")
         && [".fnt", ".png", ".plist", ".jpg", ".jpeg"]
             .iter()
@@ -274,7 +317,52 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         1.0
     };
+    let (w, h) = image.dimensions();
+    let approx_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     let cg = cg_image::from_image(env, image);
+    if is_bundle_asset && approx_bytes > 0 && approx_bytes <= MAX_SINGLE_CACHE_BYTES {
+        while State::get(env).decoded_file_cache.len() >= MAX_FILE_CACHE_ENTRIES
+            || State::get(env).file_cache_bytes.saturating_add(approx_bytes) > MAX_FILE_CACHE_BYTES
+        {
+            let oldest_key = State::get(env)
+                .decoded_file_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(oldest_key) = oldest_key else {
+                break;
+            };
+            let removed = State::get_mut(env).decoded_file_cache.remove(&oldest_key);
+            if let Some(entry) = removed {
+                let new_bytes = State::get(env).file_cache_bytes.saturating_sub(entry.approx_bytes);
+                State::get_mut(env).file_cache_bytes = new_bytes;
+                CGImageRelease(env, entry.cg_image);
+            }
+        }
+        CGImageRetain(env, cg);
+        let prev = {
+            let state = State::get_mut(env);
+            state.file_cache_clock = state.file_cache_clock.wrapping_add(1);
+            let clock = state.file_cache_clock;
+            state.file_cache_bytes = state.file_cache_bytes.saturating_add(approx_bytes);
+            let prev = state.decoded_file_cache.insert(
+                path_str,
+                CachedFileImage {
+                    cg_image: cg,
+                    scale,
+                    approx_bytes,
+                    last_used: clock,
+                },
+            );
+            if let Some(ref prev_entry) = prev {
+                state.file_cache_bytes = state.file_cache_bytes.saturating_sub(prev_entry.approx_bytes);
+            }
+            prev
+        };
+        if let Some(prev_entry) = prev {
+            CGImageRelease(env, prev_entry.cg_image);
+        }
+    }
     let host = env.objc.borrow_mut::<UIImageHostObject>(this);
     host.cg_image = cg;
     host.scale = scale;
