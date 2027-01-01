@@ -741,10 +741,34 @@ pub const CLASSES: ClassExports = objc_classes! {
                             drawable,
                         )
                         .contents_scale;
-                if layer_contents_scale.is_finite() && layer_contents_scale > 0.0 {
+                let base_scale = if layer_contents_scale.is_finite() && layer_contents_scale > 0.0 {
                     layer_contents_scale
                 } else {
                     1.0
+                };
+                // OvenBreak 2.0-2.0.3 ship no -hd Retina textures yet still call
+                // setContentScaleFactor:2 on iPhone 4, allocating a 960x640 buffer
+                // while rendering at 1x (480x320) coordinates. Force 1.0 when none
+                // of the Retina assets exist so 2.0-2.0.3 render full-screen without
+                // glitches while 2.1-2.22 keep native 960x640 Retina rendering.
+                let bundle_id = env.bundle.bundle_identifier();
+                let is_ob_20_non_retina = bundle_id == "com.mobliercorp.OvenBreak"
+                    && {
+                        let bp = env.bundle.bundle_path();
+                        !env.fs.exists(&bp.join("ov_title_ani-hd.png"))
+                            && !env.fs.exists(&bp.join("ov_menu_ui-hd.png"))
+                            && !env.fs.exists(&bp.join("ov_title_bg-hd.jpg"))
+                    };
+                let is_ob2 = bundle_id == "com.devsisters.ovenbreakx";
+                if base_scale > 1.0 && (is_ob_20_non_retina || is_ob2) {
+                    log!(
+                        "{}: forcing contents_scale {} -> 1.0 to match app viewport/projection",
+                        bundle_id,
+                        base_scale
+                    );
+                    1.0
+                } else {
+                    base_scale
                 }
             };
 
