@@ -26,6 +26,7 @@ use crate::image::{gamma_decode, gamma_encode, Image};
 use crate::mem::{GuestUSize, Mem, MutVoidPtr};
 use crate::objc::ObjC;
 use crate::Environment;
+use std::sync::OnceLock;
 
 #[derive(Copy, Clone, Default)]
 pub(super) struct CGBitmapContextData {
@@ -176,6 +177,24 @@ pub fn CGBitmapContextCreateImage(env: &mut Environment, context: CGContextRef) 
         Vec::with_capacity((bitmap_data.width * bitmap_data.height * 4) as usize);
 
     let (r_offset, g_offset, b_offset, a_offset) = pixel_offsets(&bitmap_data);
+
+    if !is_rgb555(&bitmap_data)
+        && bpp == 4
+        && (r_offset, g_offset, b_offset, a_offset) == (0, 1, 2, Some(3))
+        && raw_pixels.len() >= (bitmap_data.height * bitmap_data.bytes_per_row) as usize
+    {
+        let row_bytes = (bitmap_data.width as usize) * 4;
+        if bitmap_data.bytes_per_row as usize == row_bytes {
+            normalized_pixels.extend_from_slice(&raw_pixels[..row_bytes * bitmap_data.height as usize]);
+        } else {
+            for y in 0..bitmap_data.height {
+                let row_start = (y * bitmap_data.bytes_per_row) as usize;
+                normalized_pixels.extend_from_slice(&raw_pixels[row_start..row_start + row_bytes]);
+            }
+        }
+        let image = Image::from_pixel_vec(normalized_pixels, (bitmap_data.width, bitmap_data.height));
+        return cg_image::from_image(env, image);
+    }
 
     for y in 0..bitmap_data.height {
         let row_start = (y * bitmap_data.bytes_per_row) as usize;
@@ -414,6 +433,34 @@ fn big_endian_pixel_offsets(data: &CGBitmapContextData) -> (usize, usize, usize,
     }
 }
 
+#[inline]
+fn gamma_decode_u8(v: u8) -> f32 {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut arr = [0.0f32; 256];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = gamma_decode(i as f32 / 255.0);
+        }
+        arr
+    });
+    lut[v as usize]
+}
+
+#[inline]
+fn gamma_encode_u8(v: f32) -> u8 {
+    static LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut arr = [0u8; 4096];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = (gamma_encode(i as f32 / 4095.0) * 255.0) as u8;
+        }
+        arr
+    });
+    let idx = (v.clamp(0.0, 1.0) * 4095.0) as usize;
+    lut[idx]
+}
+
+#[inline]
 fn get_pixel(
     data: &CGBitmapContextData,
     pixels: &mut [u8],
@@ -422,28 +469,22 @@ fn get_pixel(
     if is_rgb555(data) {
         let (r, g, b) = read_rgb555(data, pixels, first_component_idx);
         return (
-            gamma_decode(r as f32 / 255.0),
-            gamma_decode(g as f32 / 255.0),
-            gamma_decode(b as f32 / 255.0),
+            gamma_decode_u8(r),
+            gamma_decode_u8(g),
+            gamma_decode_u8(b),
             1.0,
         );
     }
     let pixel_offset = pixel_offsets(data);
-    let pixel = (
-        pixels[first_component_idx + pixel_offset.0] as f32 / 255.0,
-        pixels[first_component_idx + pixel_offset.1] as f32 / 255.0,
-        pixels[first_component_idx + pixel_offset.2] as f32 / 255.0,
-        if let Some(alpha_offest) = pixel_offset.3 {
-            pixels[first_component_idx + alpha_offest] as f32 / 255.0
+    (
+        gamma_decode_u8(pixels[first_component_idx + pixel_offset.0]),
+        gamma_decode_u8(pixels[first_component_idx + pixel_offset.1]),
+        gamma_decode_u8(pixels[first_component_idx + pixel_offset.2]),
+        if let Some(alpha_offset) = pixel_offset.3 {
+            pixels[first_component_idx + alpha_offset] as f32 / 255.0
         } else {
             1.0
         },
-    );
-    (
-        gamma_decode(pixel.0),
-        gamma_decode(pixel.1),
-        gamma_decode(pixel.2),
-        pixel.3,
     )
 }
 
@@ -480,23 +521,22 @@ fn put_pixel(
     } else {
         pixel
     };
-    let (r, g, b) = (gamma_encode(r), gamma_encode(g), gamma_encode(b));
+    let (r_u8, g_u8, b_u8) = (gamma_encode_u8(r), gamma_encode_u8(g), gamma_encode_u8(b));
     if is_rgb555(data) {
-        let rgb = ((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8);
-        write_rgb555(data, pixels, first_component_idx, rgb);
+        write_rgb555(data, pixels, first_component_idx, (r_u8, g_u8, b_u8));
         return;
     }
     let pixel_offset = pixel_offsets(data);
     match data.alpha_info {
         kCGImageAlphaOnly => {
-            pixels[first_component_idx] = (a * 255.0) as u8;
+            pixels[first_component_idx] = (a.clamp(0.0, 1.0) * 255.0) as u8;
         }
         _ => {
-            pixels[first_component_idx + pixel_offset.0] = (r * 255.0) as u8;
-            pixels[first_component_idx + pixel_offset.1] = (g * 255.0) as u8;
-            pixels[first_component_idx + pixel_offset.2] = (b * 255.0) as u8;
+            pixels[first_component_idx + pixel_offset.0] = r_u8;
+            pixels[first_component_idx + pixel_offset.1] = g_u8;
+            pixels[first_component_idx + pixel_offset.2] = b_u8;
             if let Some(alpha_offset) = pixel_offset.3 {
-                pixels[first_component_idx + alpha_offset] = (a * 255.0) as u8;
+                pixels[first_component_idx + alpha_offset] = (a.clamp(0.0, 1.0) * 255.0) as u8;
             }
         }
     }
@@ -638,6 +678,108 @@ pub(super) fn draw_image(
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
 
     let (image_width, image_height) = image.dimensions();
+    if image_width == 0 || image_height == 0 || rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return;
+    }
+
+    let info = drawer.bitmap_info;
+    let can_fast_blit = drawer.transform.is_identity()
+        && !is_rgb555(&info)
+        && info.bits_per_component == 8
+        && info.alpha_info != kCGImageAlphaOnly
+        && info.color_space == kCGColorSpaceGenericRGB;
+
+    if can_fast_blit {
+        let bpp = bytes_per_pixel(&info) as usize;
+        let (r_off, g_off, b_off, a_off) = pixel_offsets(&info);
+        let blends_alpha = matches!(
+            info.alpha_info,
+            kCGImageAlphaLast
+                | kCGImageAlphaFirst
+                | kCGImageAlphaPremultipliedLast
+                | kCGImageAlphaPremultipliedFirst
+        );
+        let src_pixels = image.pixels();
+        let src_stride = (image_width as usize) * 4;
+        let dst_stride = info.bytes_per_row as usize;
+        let dst_w = info.width;
+        let dst_h = info.height;
+        let x_start = rect.origin.x.round().max(0.0) as GuestUSize;
+        let y_start = rect.origin.y.round().max(0.0) as GuestUSize;
+        let x_end = (rect.origin.x + rect.size.width).round().min(dst_w as f32) as GuestUSize;
+        let y_end = (rect.origin.y + rect.size.height).round().min(dst_h as f32) as GuestUSize;
+
+        if src_pixels.len() >= src_stride * (image_height as usize)
+            && bpp >= 3
+            && x_start < x_end
+            && y_start < y_end
+        {
+            let unscaled = (rect.size.width - image_width as f32).abs() < 0.01
+                && (rect.size.height - image_height as f32).abs() < 0.01;
+            let origin_x_i = rect.origin.x.round() as i32;
+            let origin_y_i = rect.origin.y.round() as i32;
+
+            for y in y_start..y_end {
+                let texel_y = if unscaled {
+                    let dy = (y as i32) - origin_y_i;
+                    if dy < 0 || dy >= image_height as i32 {
+                        continue;
+                    }
+                    image_height as i32 - 1 - dy
+                } else {
+                    let y_within = ((y as f32 + 0.5) - rect.origin.y) / rect.size.height;
+                    if !(0.0..1.0).contains(&y_within) {
+                        continue;
+                    }
+                    (image_height as f32 * (1.0 - y_within)) as i32
+                };
+                if texel_y < 0 || texel_y >= image_height as i32 {
+                    continue;
+                }
+                let dst_row = (dst_h - 1 - y) as usize * dst_stride;
+                let src_row = (texel_y as usize) * src_stride;
+
+                for x in x_start..x_end {
+                    let texel_x = if unscaled {
+                        let dx = (x as i32) - origin_x_i;
+                        if dx < 0 || dx >= image_width as i32 {
+                            continue;
+                        }
+                        dx
+                    } else {
+                        let x_within = ((x as f32 + 0.5) - rect.origin.x) / rect.size.width;
+                        if !(0.0..1.0).contains(&x_within) {
+                            continue;
+                        }
+                        (image_width as f32 * x_within) as i32
+                    };
+                    if texel_x < 0 || texel_x >= image_width as i32 {
+                        continue;
+                    }
+                    let src_idx = src_row + (texel_x as usize) * 4;
+                    let src_a = src_pixels[src_idx + 3];
+                    if src_a == 0 && blends_alpha {
+                        // Fully transparent pixel: destination unchanged when blending.
+                        continue;
+                    }
+                    if src_a == 255 {
+                        // Fully opaque pixel: exact copy, no gamma/blend math needed.
+                        let dst_idx = dst_row + (x as usize) * bpp;
+                        drawer.pixels[dst_idx + r_off] = src_pixels[src_idx];
+                        drawer.pixels[dst_idx + g_off] = src_pixels[src_idx + 1];
+                        drawer.pixels[dst_idx + b_off] = src_pixels[src_idx + 2];
+                        if let Some(alpha_off) = a_off {
+                            drawer.pixels[dst_idx + alpha_off] = 255;
+                        }
+                    } else if let Some(color) = image.get_pixel((texel_x, texel_y)) {
+                        drawer.put_pixel((x as i32, y as i32), color, true);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
         let texel_x = (image_width as f32 * texel_x) as i32;
         let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
