@@ -28,7 +28,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::libc::pthread::cond::pthread_cond_t;
-use crate::libc::stdio::FILE;
 use crate::window::DeviceFamily;
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, Yielder};
@@ -40,6 +39,30 @@ pub type ThreadId = usize;
 
 pub type HostContext = Coroutine<Environment, Environment, Environment>;
 
+/// Keep panic ownership on a Rust ABI frame. With Windows release LTO,
+/// inlining this cleanup into corosensei's SysV entry breaks forced unwinding.
+/// A separate frame also preserves propagation of ordinary guest failures.
+/// https://docs.rs/corosensei/0.3.3/corosensei/struct.Coroutine.html#method.force_unwind
+#[inline(never)]
+fn run_guest_coroutine<F>(
+    yielder: &Yielder<Environment, Environment>,
+    mut env: Environment,
+    body: F,
+) -> Environment
+where
+    F: FnOnce(&mut Environment) + 'static,
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_yielder(yielder, body);
+    }));
+    if let Err(payload) = result {
+        let panic_cell = env.panic_cell.clone();
+        panic_cell.set(Some(env));
+        std::panic::resume_unwind(payload);
+    }
+    env
+}
+
 /// Bookkeeping for a thread.
 pub struct Thread {
     /// Once a thread finishes, this is set to false.
@@ -47,8 +70,14 @@ pub struct Thread {
     /// If this is not [ThreadBlock::NotBlocked], the thread is not executing
     /// until a certain condition is fufilled.
     pub blocked_by: ThreadBlock,
+    /// Result of the current timed mutex wait, set by the scheduler.
+    pub(crate) timed_mutex_acquired: bool,
     /// Container for thread local state of various child modules
     pub thread_local_framework_state: frameworks::ThreadLocalState,
+    /// Whether the current API dispatch came directly from a guest SVC.
+    /// Host-initiated API calls must wait for a result; guest message sends
+    /// can tail-call their implementation and allow exceptions to unwind it.
+    direct_guest_call: bool,
     /// The thread's return value, including an explicit main-thread pthread_exit.
     return_value: Option<MutVoidPtr>,
     /// Context object containing the CPU state for this thread.
@@ -70,6 +99,9 @@ pub struct Thread {
     /// Address range of this thread's stack, used to check if addresses are in
     /// range while producing a stack trace.
     pub stack: Option<std::ops::RangeInclusive<u32>>,
+    /// Whether the emulator may free the stack after the thread exits.
+    owns_stack: bool,
+    pub(crate) signals: libc::signal::ThreadSignals,
 }
 
 impl Thread {
@@ -135,6 +167,8 @@ pub static LAST_HOST_CALL_SYMBOL_LEN: std::sync::atomic::AtomicUsize =
 pub enum GuestTermination {
     Exit(i32),
     Signal(i32),
+    /// The desktop game window was closed; reopen the app picker.
+    ReturnToPicker,
 }
 
 impl GuestTermination {
@@ -144,6 +178,7 @@ impl GuestTermination {
             Self::Exit(code) => code & 0xff,
             // Shell convention; do not send a host signal to the emulator.
             Self::Signal(signal) => 128 + signal,
+            Self::ReturnToPicker => 0,
         }
     }
 }
@@ -196,6 +231,16 @@ pub struct Environment {
     /// pointer. See `debug_cpu_error`.
     cpu_error_bypass_last_lr: Option<u32>,
     cpu_error_bypass_lr_count: u32,
+    /// Tracks consecutive guest CPU-trap bypasses at the same faulting PC,
+    /// regardless of the return address. The `(pc, lr)` pair and the
+    /// "same LR" counters above both miss the case where one bogus PC is
+    /// reached from many different callers, which is what a wild jump into the
+    /// image header or a data blob looks like. See `debug_cpu_error`.
+    cpu_error_bypass_last_pc: Option<u32>,
+    cpu_error_bypass_pc_count: u32,
+    /// Thread and stack pointer of the most recent deliberate guest trap
+    /// (`udf`/`trap`/`bkpt`) that was bypassed.
+    last_deliberate_trap_bypass: Option<(ThreadId, u32)>,
     /// Per-site counters for instructions dynarmic could not decode inside a
     /// code section and that were skipped as no-ops (keyed on the fault PC).
     /// Only used to rate-limit logging. See `debug_cpu_error`.
@@ -203,9 +248,15 @@ pub struct Environment {
     /// Guest process result, consumed at the return-to-host boundary without
     /// terminating the host process inside a linked libc function.
     guest_termination_requested: Option<GuestTermination>,
+    /// The interrupted main-thread coroutine while UIKit delivers the
+    /// user-requested shutdown callbacks. Kept for safe unwinding on drop.
+    interrupted_main_context: Option<HostContext>,
     /// A required Unity player archive could not be resolved or read from the
     /// mounted bundle. Retained to report the first missing archive once.
     missing_unity_player_archive: Option<String>,
+    /// A panic raised by a host function inside the JIT, waiting to be
+    /// resumed where unwinding is possible. See [Environment::try_leaf_call].
+    leaf_call_panic: Option<Box<dyn std::any::Any + Send>>,
     /// A linked host function deliberately redirected the guest PC. This skips
     /// the normal post-SVC return, which would overwrite the new continuation
     /// for compact four-byte stubs.
@@ -306,14 +357,21 @@ enum GuestTrapRecovery {
 pub enum ThreadBlock {
     // Default state. (thread is not blocked)
     NotBlocked,
+    PipeRead(crate::libc::posix_io::FileDescriptor),
+    // Thread is waiting for an unmasked signal.
+    Signal,
     // Thread is sleeping. (until Instant)
     Sleeping(Instant),
     // Guest deadline, rescaled dynamically by the game clock.
     GuestSleeping(Instant),
     // Thread is waiting for a mutex to unlock.
     Mutex(MutexId),
+    // Mutex acquisition with a deadline in guest time.
+    TimedMutex(MutexId, Instant),
     // Thread is waiting on a semaphore.
-    Semaphore(MutPtr<sem_t>),
+    Semaphore(Rc<libc::semaphore::SemaphoreWaiter>),
+    // Thread is waiting on a Linux futex word.
+    LinuxFutex(Rc<libc::linux_arm::FutexWaiter>),
     // Thread is waiting on a condition variable
     Condition(MutPtr<pthread_cond_t>, Option<Duration>),
     // Thread is waiting for another thread to finish (joining).
@@ -325,8 +383,6 @@ pub enum ThreadBlock {
     // resuming.
     #[allow(dead_code)]
     Suspended(usize, Box<ThreadBlock>),
-    // Thread is waiting on a FILE object lock.
-    FileObjectLock(MutPtr<FILE>),
     // Thread is waiting for a KeyMgr process-wide pointer lock.
     KeymgrLock(i32),
 }
@@ -376,24 +432,24 @@ fn generate_binary_load_order(graph: &[BinaryDependencyNode]) -> Result<Vec<usiz
     let node_to_index: HashMap<_, _> = graph
         .iter()
         .enumerate()
-        .map(|(idx, node)| (node.name.as_str(), idx))
+        .map(|(idx, node)| (canonicalize_dylib_path(&node.name), idx))
         .collect();
     let mut node_dependents = HashMap::new();
     let mut node_in_degrees: HashMap<_, _> = node_to_index.values().map(|&idx| (idx, 0)).collect();
 
     for node in graph {
         let &bin_index = node_to_index
-            .get(node.name.as_str())
+            .get(&canonicalize_dylib_path(&node.name))
             .ok_or_else(|| format!("Failed to find {:?} name mapping", &node.name))?;
 
-        // Bin names dont include prefix while dynamic lib paths do
-        for dependency in node
-            .dependencies
-            .iter()
-            .map(|path| path.strip_prefix("/usr/lib/").unwrap_or(path.as_str()))
-        {
+        for dependency in &node.dependencies {
+            let dependency = canonicalize_dylib_path(dependency);
             // Ignore dependencies that are not included in packaged dylibs
-            let Some(&dylib_index) = node_to_index.get(dependency) else {
+            let Some(&dylib_index) = node_to_index.get(&dependency).or_else(|| {
+                dependency
+                    .strip_prefix("/usr/lib/")
+                    .and_then(|name| node_to_index.get(name))
+            }) else {
                 continue;
             };
 
@@ -458,6 +514,32 @@ fn generate_binary_load_order(graph: &[BinaryDependencyNode]) -> Result<Vec<usiz
 static ENVIRONMENT_INSTANCE_EXISTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Tests creating a real environment must respect its process-wide singleton.
+#[cfg(test)]
+pub(crate) static ENVIRONMENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Ceiling for the app's heap when the RAM limiter is left on "Default".
+///
+/// iOS does not let an app have the whole device: jetsam kills a foreground
+/// app somewhere around half of physical memory, which is why a game that
+/// grows its heap without collecting never gets past a few hundred megabytes
+/// on a real phone. Without a ceiling the same game takes all 4 GiB of the
+/// guest address space and, on an Android host, takes the phone down with it
+/// (a crowd of apps and the GPU share the same RAM, and the kernel kills the
+/// biggest process last).
+///
+/// So "Default" means half of the Device model's RAM, which makes the Device
+/// choice matter for real, with two practical clamps: at least 256 MiB, since
+/// half the RAM of the earliest profiles is only 64-128 MiB and can be too
+/// restrictive for some apps, and at most 2 GiB, because the app's segments,
+/// thread stacks and the null segment share the same 4 GiB address space.
+fn default_guest_heap_cap(device_family: DeviceFamily) -> GuestUSize {
+    const FLOOR: u64 = 256 * 1024 * 1024;
+    const CEILING: u64 = 2 * 1024 * 1024 * 1024;
+    let half = device_family.physical_memory() / 2;
+    half.clamp(FLOOR, CEILING) as GuestUSize
+}
+
 impl Environment {
     /// Loads the binary and sets up the emulator.
     pub fn new(
@@ -487,67 +569,14 @@ impl Environment {
                 // if sound is silent.
             }
         }
+        // A compatibility profile above may have changed the environment after
+        // the caches were last refreshed (the app picker also runs the same
+        // code), so make the cached `TOUCHHLE_*` flags re-read it.
+        crate::env_flags::invalidate_caches();
         // Enforces the one (real) Environment limit. See `with_yielder` for
         // why this is needed.
         if ENVIRONMENT_INSTANCE_EXISTS.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Err("Only one (real) Environment can exist at a time!".to_string());
-        }
-
-        // Certain apps need to launch in a non-portrait orientation, and this
-        // should be handled before creating the window because handling of
-        // window rotation after-the-fact is somewhat glitchy.
-        // This also ensures the splash screen is correctly oriented.
-        //
-        // Only force a non-portrait orientation when the app explicitly
-        // does NOT advertise portrait support. Storyboard apps (and any
-        // other modern UIKit binary) routinely declare every orientation
-        // they can run in via `UISupportedInterfaceOrientations`, and
-        // picking the first non-portrait entry would force them into
-        // landscape even when portrait is perfectly fine. Apple's own
-        // launch logic uses portrait by default whenever it's listed, so
-        // mirror that.
-        let portrait_supported = bundle
-            .supported_interface_orientations()
-            .contains(&"UIInterfaceOrientationPortrait");
-        if options.initial_orientation == window::DeviceOrientation::Portrait && !portrait_supported
-        {
-            if let Some(&non_portrait_orientation) = bundle
-                .supported_interface_orientations()
-                .iter()
-                .find(|&&o| o != "UIInterfaceOrientationPortrait")
-            {
-                // TODO: Overwriting the options might not be ideal; do we need
-                //       to distinguish this kind of orientation change from
-                //       others?
-                options.initial_orientation = match non_portrait_orientation {
-                    // UIInterfaceOrientation values are flipped relative to
-                    // (UI)DeviceOrientation values (content has to rotate in
-                    // the opposite direction to how the device rotates).
-                    "UIInterfaceOrientationLandscapeLeft" => {
-                        window::DeviceOrientation::LandscapeRight
-                    }
-                    "UIInterfaceOrientationLandscapeRight" => {
-                        window::DeviceOrientation::LandscapeLeft
-                    }
-                    // This appears to be an older way set the orientation.
-                    // From testing, it seems to correspond to left.
-                    "UIInterfaceOrientationLandscape" => window::DeviceOrientation::LandscapeLeft,
-
-                    // ДОБАВЛЯЕМ СЮДА ПРИВЯЗКУ К ОБЫЧНОМУ ПОРТРЕТУ:
-                    "UIInterfaceOrientationPortraitUpsideDown" => {
-                        window::DeviceOrientation::Portrait
-                    }
-
-                    other => {
-                        log!(
-                            "Warning: Unsupported startup orientation: {:?}; defaulting to Portrait.",
-                            other
-                        );
-                        window::DeviceOrientation::Portrait
-                    }
-                };
-                log!("App needs non-portrait user interface orientation {:?}, applying device orientation {:?}.", non_portrait_orientation, options.initial_orientation);
-            }
         }
 
         let device_family_override = options.device_family;
@@ -631,12 +660,19 @@ impl Environment {
         log!("{:?} device family is chosen.", device_family);
         options.device_family = Some(device_family);
 
+        // Resolve the device-specific plist before creating the splash window
+        // or starting the guest. Preserve explicit emulator launch overrides.
+        if options.initial_orientation == window::DeviceOrientation::Portrait {
+            options.initial_orientation = bundle.initial_interface_orientation(device_family);
+        }
+        log_dbg!("Initial virtual device pose: {:?}", options.initial_orientation);
+
         // Read the executable before constructing the Mach-O image below;
         // this lets us reuse the bytes instead of reading the file twice.
         let executable_path = bundle.executable_path();
         let executable_name = executable_path.file_name().unwrap().to_string();
         let executable_bytes = fs
-            .read(executable_path)
+            .read_shared(&executable_path)
             .map_err(|_| "Could not load executable: Could not read executable file".to_string())?;
 
         let window = if options.headless {
@@ -652,25 +688,30 @@ impl Environment {
             // doing an exact-match check on the plist's spelling instead was
             // what made the picker log "Using launch image" for a file that
             // then silently wasn't shown.
-            let launch_image = bundle
-                .launch_image_path(&fs, device_family)
-                .and_then(|path| {
-                    let res = fs
-                        .read(path)
-                        .map_err(|_| "Could not read launch image file".to_string())
-                        .and_then(|bytes| {
-                            image::Image::from_bytes(&bytes)
-                                .map_err(|e| format!("Could not parse launch image: {e}"))
-                        });
-                    if let Err(ref e) = res {
-                        log!("Warning: {}", e);
-                    };
-                    res.ok()
-                });
+            let launch_image = if options.skip_launch_image {
+                None
+            } else {
+                bundle
+                    .launch_image_path(&fs, device_family, options.initial_orientation)
+                    .and_then(|(path, orientation_specific)| {
+                        let res = fs
+                            .read(path)
+                            .map_err(|_| "Could not read launch image file".to_string())
+                            .and_then(|bytes| {
+                                crate::image::load_image_cached(&bytes)
+                                    .map_err(|e| format!("Could not parse launch image: {e}"))
+                            });
+                        if let Err(ref e) = res {
+                            log!("Warning: {}", e);
+                        };
+                        res.ok().map(|image| (image, orientation_specific))
+                    })
+            };
             Some(Box::new(window::Window::new(
                 &format!(
-                    "{} (touchHLE {}{}{})",
+                    "{} ({} {}{}{})",
                     bundle.display_name(),
+                    super::DISPLAY_NAME,
                     super::branding(),
                     if super::branding().is_empty() {
                         ""
@@ -680,108 +721,128 @@ impl Environment {
                     super::VERSION
                 ),
                 icon.ok(),
-                launch_image.map(|image| (image, false)),
+                launch_image,
                 &options,
+                /* is_app_picker: */ false,
             )?))
         };
 
         let mut mem = mem::Mem::new();
+        // The RAM limiter caps the app's heap (see `--memory-limit=` and the
+        // "RAM Limiter" row of the graphical settings screen). With no choice
+        // made, the ceiling still comes from the Device model, standing in for
+        // iOS's jetsam limit: see `default_guest_heap_cap`.
+        let heap_cap = match options.memory_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => default_guest_heap_cap(device_family),
+        };
+        mem.set_memory_limit(Some(heap_cap));
+        match options.memory_limit_mb {
+            Some(mb) => log!(
+                "RAM limiter: the app's heap is capped at {} MiB; the overlay shows it as VMEM used/limit.",
+                mb
+            ),
+            None => log!(
+                "Guest heap: capped at {} MiB, half of the {:?} model's RAM (iOS would kill the app around there); the overlay shows it as VMEM used/limit. Set RAM Limiter to change it.",
+                heap_cap / (1024 * 1024),
+                device_family
+            ),
+        }
 
-        let is_spore = bundle.bundle_identifier().starts_with("com.ea.spore");
-        let is_critter_crunch = bundle
-            .bundle_identifier()
-            .starts_with("com.capybaragames.CritterCrunch")
-            || bundle
-                .bundle_identifier()
-                .starts_with("com.go.starwave.CritterCrunch");
-        let is_geometry_dash = bundle
-            .bundle_identifier()
-            .starts_with("com.robtop.geometryjump");
-        let is_wheres_my_water = bundle.bundle_identifier() == "com.disney.SwampyGame";
-        let is_gravity_guy = bundle.bundle_identifier() == "com.miniclip.gravityguy";
-        // We always reset this flag depending on which game is launched.
-        mem.zero_memory_on_free = !is_spore
-            && !is_critter_crunch
-            && !is_geometry_dash
-            && !is_wheres_my_water
-            && !is_gravity_guy;
-        if is_spore {
-            log!("Applying game-specific hack for Spore Origins: zeroing memory on alloc instead of free.");
+        mem.zero_memory_on_free = !options.zero_memory_on_alloc;
+        if mem.zero_memory_on_free {
+            log!("Guest heap clearing on free is enabled.");
         }
-        if is_critter_crunch {
-            // Without this hack, every time a critter 'explodes',
-            // the game crashes with a null page access error.
-            log!("Applying game-specific hack for Critter Crunch: zeroing memory on alloc instead of free.");
-        }
-        if is_geometry_dash {
-            // Geometry Dash plays its music as FMOD streams fed from a memory
-            // buffer that the game frees as soon as createStream() has
-            // returned. Scrubbing freed memory (the default) therefore wipes
-            // the song out from under FMOD's streamer, which then decodes
-            // silence and the game retries loading the track, while one-shot
-            // samples — decoded before the buffer is freed — keep working.
-            // That is exactly the reported symptom: sound effects are audible,
-            // music never is. Real malloc leaves freed bytes in place until the
-            // chunk is reused, so zero on alloc instead, as for Spore Origins
-            // and Critter Crunch above.
-            log!("Applying game-specific hack for Geometry Dash: zeroing memory on alloc instead of free.");
-        }
-        if is_wheres_my_water {
-            // When a finger is lifted, Where's My Water's
-            // Widget_FingerCatcher::lostFingerHandled() walks a std::list
-            // through a node that has already been freed. With freed memory
-            // scrubbed, the node's `next` pointer reads as NULL and the walk
-            // loops forever on the null page, freezing the game on the first
-            // dig. Real malloc leaves the stale link in place.
-            log!("Applying game-specific hack for Where's My Water: zeroing memory on alloc instead of free.");
-        }
-        if is_gravity_guy {
-            // Gravity Guy reads memory it has already freed while the first
-            // level starts. With freed memory scrubbed, the camera usually
-            // races tens of thousands of points ahead within a few frames, so
-            // the player is never on screen and the tutorial never appears.
-            // Real malloc leaves the freed bytes in place. (This makes a good
-            // start much more likely but not certain yet.)
-            log!("Applying game-specific hack for Gravity Guy: zeroing memory on alloc instead of free.");
-        }
-        let executable = mach_o::MachO::load_from_bytes(
+        let mut executable = mach_o::MachO::load_from_bytes(
             &executable_bytes,
             &mut mem,
             executable_name,
             /* slide: */ 0,
         )
         .map_err(|e| format!("Could not load executable: {e}"))?;
+        executable.loaded_path = executable_path.as_str().to_owned();
         drop(executable_bytes);
 
-        let dylibs = load_transitive_dependencies(&executable.dynamic_libraries, |dylib| {
+        use crate::dyld::dylib_paths::{expand_run_paths, resolve_install_name};
+        let main_run_paths = expand_run_paths(
+            &executable.run_paths,
+            &executable_path,
+            &executable_path,
+            &[],
+        );
+        let find_guest_file = |path: &fs::GuestPath| {
+            let path = fs.resolve_case_insensitive_path(path)?;
+            fs.is_file(&path).then_some(path)
+        };
+        let mut inherited_run_paths = HashMap::new();
+        let roots: Vec<String> = executable
+            .dynamic_libraries
+            .iter()
+            .map(|install_name| {
+                let path = resolve_install_name(
+                    install_name,
+                    &executable_path,
+                    &executable_path,
+                    &main_run_paths,
+                    find_guest_file,
+                );
+                inherited_run_paths
+                    .entry(canonicalize_dylib_path(&path))
+                    .or_insert_with(|| main_run_paths.clone());
+                path
+            })
+            .collect();
+        executable.dynamic_libraries = roots.clone();
+        let dylibs = load_transitive_dependencies(&roots, |dylib| {
             let dylib_path = fs::GuestPath::new(dylib);
             if fs.is_file(dylib_path) {
-                assert!(dylib_path.as_str().starts_with("/usr/lib/"));
                 let name = dylib_path.file_name().unwrap();
-                let dylib_slide = match name {
-                    "libstdc++.6.dylib" | "libstdc++.6.0.9.dylib" => 0x3748a000,
-                    "libc++.1.dylib" => 0x38000000,
-                    "libc++abi.dylib" => 0x38100000,
-                    "libiconv.2.dylib" => 0x32000000,
-                    "libgcc_s.1.dylib" => 0x30000000,
-                    "libz.1.dylib" | "libz.1.2.3.dylib" | "libz.dylib" | "libz.1.1.3.dylib" => 0,
-                    "libsqlite3.dylib" | "libsqlite3.0.dylib" => 0,
-                    _ => {
-                        log!(
-                            "Warning: unknown binary slide for {:?}; loading at slide 0. App may fail to bind some symbols.",
-                            name
-                        );
-                        0
+                let resource_slide = if dylib.starts_with("/usr/lib/") {
+                    match name {
+                        "libstdc++.6.dylib" | "libstdc++.6.0.9.dylib" => Some(0x3748a000),
+                        "libc++.1.dylib" => Some(0x38000000),
+                        "libc++abi.dylib" => Some(0x38100000),
+                        "libiconv.2.dylib" => Some(0x32000000),
+                        "libgcc_s.1.dylib" => Some(0x30000000),
+                        "libz.1.dylib" | "libz.1.2.3.dylib" | "libz.dylib" | "libz.1.1.3.dylib" => {
+                            Some(0)
+                        }
+                        "libsqlite3.dylib" | "libsqlite3.0.dylib" => Some(0),
+                        _ => None,
                     }
+                } else {
+                    None
                 };
-                let binary = mach_o::MachO::load_from_file(
-                    fs::GuestPath::new(dylib),
-                    &fs,
-                    &mut mem,
-                    dylib_slide,
-                )
+                let mut binary = match resource_slide {
+                    Some(slide) => mach_o::MachO::load_from_file(dylib_path, &fs, &mut mem, slide),
+                    None => {
+                        mach_o::MachO::load_from_file_automatically_slid(dylib_path, &fs, &mut mem)
+                    }
+                }
                 .map_err(|e| format!("Could not load bundled dylib: {e}"))?;
-                let dependencies = binary.dynamic_libraries.clone();
+                let inherited = inherited_run_paths
+                    .remove(&canonicalize_dylib_path(dylib))
+                    .unwrap_or_default();
+                let run_paths =
+                    expand_run_paths(&binary.run_paths, dylib_path, &executable_path, &inherited);
+                let dependencies: Vec<String> = binary
+                    .dynamic_libraries
+                    .iter()
+                    .map(|install_name| {
+                        let path = resolve_install_name(
+                            install_name,
+                            dylib_path,
+                            &executable_path,
+                            &run_paths,
+                            find_guest_file,
+                        );
+                        inherited_run_paths
+                            .entry(canonicalize_dylib_path(&path))
+                            .or_insert_with(|| run_paths.clone());
+                        path
+                    })
+                    .collect();
+                binary.dynamic_libraries = dependencies.clone();
                 Ok(Some((binary, dependencies)))
             } else {
                 let implemented_in_host = crate::dyld::DYLIB_LIST
@@ -818,7 +879,13 @@ impl Environment {
         let mut objc = objc::ObjC::new();
 
         let mut dyld = dyld::Dyld::new();
-        dyld.do_initial_linking(&bundle, &bins, &mut mem, &mut objc);
+        dyld.do_initial_linking(
+            &bundle,
+            &bins,
+            &mut mem,
+            &mut objc,
+            options.preserve_dyld_stubs,
+        );
 
         let cpu = cpu::Cpu::new(match options.direct_memory_access {
             true => Some(&mut mem),
@@ -831,188 +898,176 @@ impl Environment {
         // StackOverflowError -> SIGABRT). Give it the same 16MB as SDLThread.
         let main_thread_init_stack = DefaultStack::new(16 * 1024 * 1024)
             .expect("failed to allocate main guest coroutine stack");
-        let main_thread_init_routine = Coroutine::with_stack(
-            main_thread_init_stack,
-            move |yielder, mut env: Environment| {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    env.with_yielder(yielder, move |env| {
-                        echo!("CPU emulation begins now.");
-                        // Some apps use the stack inside the static initializer.
-                        // While properly behaving apps should be fine, some app
-                        // will try to poke the top of the stack, so we'll give
-                        // it some room.
-                        env.cpu.regs_mut()[Cpu::SP] = 0xFFFFF000;
+        let main_thread_init_routine =
+            Coroutine::with_stack(main_thread_init_stack, move |yielder, env: Environment| {
+                run_guest_coroutine(yielder, env, move |env| {
+                    echo!("CPU emulation begins now.");
+                    // Some apps use the stack inside the static initializer.
+                    // While properly behaving apps should be fine, some app
+                    // will try to poke the top of the stack, so we'll give
+                    // it some room.
+                    env.cpu.regs_mut()[Cpu::SP] = 0xFFFFF000;
 
-                        // Call `+load` method on classes where it's defined.
-                        // TODO: `+load` methods from our image should take priority
-                        // over frameworks ones.
-                        // TODO: a category `+load` method should be called after
-                        // the class's own +load method.
-                        // Note: `+load` is sent without triggering `+initialize`,
-                        // matching the runtime's guarantee that `+load` runs first.
-                        let mut to_be_loaded = Vec::new();
-                        let mut processed = HashSet::new();
-                        let load_sel: objc::SEL = env
+                    // Call `+load` method on classes where it's defined.
+                    // TODO: `+load` methods from our image should take priority
+                    // over frameworks ones.
+                    // TODO: a category `+load` method should be called after
+                    // the class's own +load method.
+                    // Note: `+load` is sent without triggering `+initialize`,
+                    // matching the runtime's guarantee that `+load` runs first.
+                    let mut to_be_loaded = Vec::new();
+                    let mut processed = HashSet::new();
+                    let load_sel: objc::SEL = env
+                        .objc
+                        .register_host_selector("load".to_string(), &mut env.mem);
+                    for (class_name, &class) in env.objc.all_classes() {
+                        if processed.contains(&class) {
+                            continue;
+                        }
+                        if env.objc.is_unimplemented_class(class) || env.objc.is_fake_class(class) {
+                            continue;
+                        }
+                        if env
                             .objc
-                            .register_host_selector("load".to_string(), &mut env.mem);
-                        for (class_name, &class) in env.objc.all_classes() {
-                            if processed.contains(&class) {
-                                continue;
-                            }
-                            if env.objc.is_unimplemented_class(class)
-                                || env.objc.is_fake_class(class)
-                            {
-                                continue;
-                            }
-                            if env
-                                .objc
-                                .object_has_uninherited_method(&env.mem, class, load_sel)
-                            {
-                                log_dbg!(
-                                    "Calling +load on inheritance chain of {} class",
-                                    class_name
-                                );
-                                let mut inherited = Vec::new();
-                                let mut curr_class = class;
-                                while curr_class != objc::nil
-                                    && !env.objc.is_unimplemented_class(curr_class)
-                                    && !env.objc.is_fake_class(curr_class)
-                                {
-                                    if !processed.contains(&curr_class)
-                                        && env.objc.object_has_uninherited_method(
-                                            &env.mem, curr_class, load_sel,
-                                        )
-                                    {
-                                        inherited.push(curr_class);
-                                        processed.insert(curr_class);
-                                    }
-                                    curr_class = env.objc.get_superclass(curr_class);
-                                }
-                                to_be_loaded.extend(inherited.into_iter().rev());
-                            }
-                        }
-                        for &class in &to_be_loaded {
-                            () = objc::msg_send_no_initialize(env, (class, load_sel));
-                        }
-
-                        // Static initializers for libraries must be run before
-                        // the initializer in the app binary.
-                        for bin_idx in env.get_sorted_bin_indices().unwrap() {
-                            let Some(bin) = env.bins.get(bin_idx) else {
-                                continue;
-                            };
-                            let Some(section) =
-                                bin.get_section(mach_o::SectionType::ModInitFuncPointers)
-                            else {
-                                continue;
-                            };
-
-                            log_dbg!("Calling static initializers for {:?}", bin.name);
-                            assert!(section.size % 4 == 0);
-
-                            let base: mem::ConstPtr<abi::GuestFunction> =
-                                mem::Ptr::from_bits(section.addr);
-
-                            let count = section.size / 4;
-                            for i in 0..count {
-                                let func = env.mem.read(base + i);
-
-                                log_dbg!(
-                                    "Calling static initializer at {:?} from {:?}",
-                                    func,
-                                    (base + i)
-                                );
-
-                                () = func.call_from_host(env, ());
-                            }
-                            log_dbg!("Static initialization done");
-                        }
-
+                            .object_has_uninherited_method(&env.mem, class, load_sel)
                         {
-                            let bin_path = env.bundle.executable_path();
+                            log_dbg!("Calling +load on inheritance chain of {} class", class_name);
+                            let mut inherited = Vec::new();
+                            let mut curr_class = class;
+                            while curr_class != objc::nil
+                                && !env.objc.is_unimplemented_class(curr_class)
+                                && !env.objc.is_fake_class(curr_class)
+                            {
+                                if !processed.contains(&curr_class)
+                                    && env.objc.object_has_uninherited_method(
+                                        &env.mem, curr_class, load_sel,
+                                    )
+                                {
+                                    inherited.push(curr_class);
+                                    processed.insert(curr_class);
+                                }
+                                curr_class = env.objc.get_superclass(curr_class);
+                            }
+                            to_be_loaded.extend(inherited.into_iter().rev());
+                        }
+                    }
+                    for &class in &to_be_loaded {
+                        () = objc::msg_send_no_initialize(env, (class, load_sel));
+                    }
 
-                            let envp_list: Vec<String> = env
-                                .env_vars
-                                .clone()
-                                .iter_mut()
-                                .map(|tuple| {
-                                    [
-                                        std::str::from_utf8(tuple.0).unwrap(),
-                                        "=",
-                                        env.mem.cstr_at_utf8(*tuple.1).unwrap(),
-                                    ]
-                                    .concat()
-                                })
-                                .collect();
+                    // Static initializers for libraries must be run before
+                    // the initializer in the app binary.
+                    for bin_idx in env.get_sorted_bin_indices().unwrap() {
+                        let Some(bin) = env.bins.get(bin_idx) else {
+                            continue;
+                        };
+                        let Some(section) =
+                            bin.get_section(mach_o::SectionType::ModInitFuncPointers)
+                        else {
+                            continue;
+                        };
 
-                            let envp_ref_list: Vec<&str> =
-                                envp_list.iter().map(|keyvalue| keyvalue.as_str()).collect();
+                        log_dbg!("Calling static initializers for {:?}", bin.name);
+                        assert!(section.size % 4 == 0);
 
-                            let bin_path_apple_key =
-                                format!("executable_path={}", bin_path.as_str());
+                        let base: mem::ConstPtr<abi::GuestFunction> =
+                            mem::Ptr::from_bits(section.addr);
 
-                            let argv = Vec::from_iter(
-                                std::iter::once(bin_path.as_str())
-                                    .chain(app_args.iter().map(|s| s.as_str())),
+                        let count = section.size / 4;
+                        for i in 0..count {
+                            let func = env.mem.read(base + i);
+
+                            log_dbg!(
+                                "Calling static initializer at {:?} from {:?}",
+                                func,
+                                (base + i)
                             );
 
-                            let envp = envp_ref_list.as_slice();
-                            let apple = &[bin_path_apple_key.as_str()];
-                            stack::prep_stack_for_start(
-                                &mut env.mem,
-                                &mut env.cpu,
-                                &argv,
-                                envp,
-                                apple,
-                                entry_point_is_lc_main,
-                            );
+                            () = func.call_from_host(env, ());
                         }
+                        log_dbg!("Static initialization done");
+                    }
 
-                        // Manually call here, since running call_from_host pushes
-                        // a stack frame and disrupts abi for _start.
-                        env.cpu
-                            .branch_with_link(entry_point_addr, env.dyld.thread_exit_routine());
+                    {
+                        let bin_path = env.bundle.executable_path();
 
-                        env.run_call();
+                        let envp_list: Vec<String> = env
+                            .env_vars
+                            .clone()
+                            .iter_mut()
+                            .map(|tuple| {
+                                [
+                                    std::str::from_utf8(tuple.0).unwrap(),
+                                    "=",
+                                    env.mem.cstr_at_utf8(*tuple.1).unwrap(),
+                                ]
+                                .concat()
+                            })
+                            .collect();
 
-                        let exited_via_pthread = env.threads[0].return_value.is_some();
-                        if exited_via_pthread {
-                            env.exit_if_last_thread();
-                        } else if entry_point_is_lc_main && !env.is_guest_termination_requested() {
-                            // LC_MAIN enters main directly: dyld normally
-                            // passes its return value to exit(), including
-                            // the registered atexit handlers.
-                            let code = env.cpu.regs()[0] as i32;
-                            crate::libc::stdlib::exit(env, code);
+                        let envp_ref_list: Vec<&str> =
+                            envp_list.iter().map(|keyvalue| keyvalue.as_str()).collect();
+
+                        let bin_path_apple_key = format!("executable_path={}", bin_path.as_str());
+
+                        let argv = Vec::from_iter(
+                            std::iter::once(bin_path.as_str())
+                                .chain(app_args.iter().map(|s| s.as_str())),
+                        );
+
+                        let envp = envp_ref_list.as_slice();
+                        let apple = &[bin_path_apple_key.as_str()];
+                        stack::prep_stack_for_start(
+                            &mut env.mem,
+                            &mut env.cpu,
+                            &argv,
+                            envp,
+                            apple,
+                            entry_point_is_lc_main,
+                        );
+                    }
+
+                    // Manually call here, since running call_from_host pushes
+                    // a stack frame and disrupts abi for _start.
+                    env.cpu
+                        .branch_with_link(entry_point_addr, env.dyld.thread_exit_routine());
+
+                    env.run_call();
+
+                    let exited_via_pthread = env.threads[0].return_value.is_some();
+                    if exited_via_pthread {
+                        if !env.is_guest_termination_requested() {
+                            libc::pthread::key::cleanup_thread_tsd(env);
                         }
+                        env.exit_if_last_thread();
+                    } else if entry_point_is_lc_main && !env.is_guest_termination_requested() {
+                        // LC_MAIN enters main directly: dyld normally
+                        // passes its return value to exit(), including
+                        // the registered atexit handlers.
+                        let code = env.cpu.regs()[0] as i32;
+                        crate::libc::stdlib::exit_session(env, code);
+                    }
 
-                        if env.guest_termination_requested.is_some() {
-                            echo!(
-                                "Guest requested controlled termination; returning to the host."
-                            );
-                        } else if !exited_via_pthread {
-                            panic!("Main function exited unexpectedly!");
-                        }
-                    })
-                }));
-
-                if let Err(e) = res {
-                    let panic_cell = env.panic_cell.clone();
-                    panic_cell.set(Some(env));
-                    std::panic::resume_unwind(e);
-                }
-                env
-            },
-        );
+                    if env.guest_termination_requested.is_some() {
+                        echo!("Guest requested controlled termination; returning to the host.");
+                    } else if !exited_via_pthread {
+                        panic!("Main function exited unexpectedly!");
+                    }
+                })
+            });
 
         let main_thread = Thread {
             active: true,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: None,
             host_context: Some(main_thread_init_routine),
             stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=mem::Mem::MAIN_THREAD_STACK_HIGH_END),
+            owns_stack: false,
+            signals: Default::default(),
             thread_local_framework_state: Default::default(),
+            direct_guest_call: false,
         };
 
         let mut env = Environment {
@@ -1045,9 +1100,14 @@ impl Environment {
             cpu_error_bypass_total: 0,
             cpu_error_bypass_last_lr: None,
             cpu_error_bypass_lr_count: 0,
+            cpu_error_bypass_last_pc: None,
+            cpu_error_bypass_pc_count: 0,
+            last_deliberate_trap_bypass: None,
             cpu_skipped_instruction_sites: HashMap::new(),
             guest_termination_requested: None,
+            interrupted_main_context: None,
             missing_unity_player_archive: None,
+            leaf_call_panic: None,
             guest_control_flow_redirected: false,
             host_to_guest_stack_frames: Vec::new(),
             trainer: crate::trainer::Trainer::new(false),
@@ -1055,10 +1115,29 @@ impl Environment {
 
         env.trainer = crate::trainer::Trainer::new(!env.options.trainer_disabled);
         env.set_tpidruro_for_current_thread();
+        // Seed the in-game quick menu with what the app was actually launched
+        // with, so its panel starts from the real state rather than defaults.
+        crate::quick_menu::init(
+            env.options.quick_menu,
+            env.options.performance_overlay_enabled,
+            env.options.fps_limit,
+            env.options.memory_limit_mb,
+            !env.options.trainer_disabled,
+        );
+        // The "Bind buttons" overlay loads this app's saved gamepad bindings.
+        crate::button_bind::init(
+            env.options.bind_buttons,
+            Some(launched_bundle_id.as_str()),
+        );
 
         if env.options.dumping_options.any() {
             env.dump_file =
                 Some(std::fs::File::create(&env.options.dumping_file).map_err(|e| e.to_string())?);
+        }
+
+        env.options.interface_oriented_screen = frameworks::uikit::use_interface_oriented_screen(&env);
+        if let Some(window) = env.window.as_mut() {
+            window.set_interface_oriented_screen(env.options.interface_oriented_screen);
         }
 
         env.set_up_initial_env_vars();
@@ -1127,6 +1206,7 @@ impl Environment {
     }
 
     /// Set up the emulator environment without loading an app binary.
+    /// Headless mode also supports framework and lifecycle regression tests.
     ///
     /// This is a special mode that only exists to support the app picker, which
     /// uses the emulated environment to draw its UI and process input. Filling
@@ -1150,10 +1230,8 @@ impl Environment {
 
         let launch_image = None;
 
-        assert!(!options.headless);
-        // On macOS, leave NSApp's icon alone so Launch Services keeps the
-        // bundled HyperHLE.icns icon. SDL_SetWindowIcon would replace the Dock
-        // icon with the app picker's fallback artwork.
+        // On macOS, passing no icon restores the bundle's Dock icon after a
+        // game has replaced it through SDL_SetWindowIcon.
         #[cfg(target_os = "macos")]
         let window_icon = {
             let _ = icon;
@@ -1161,23 +1239,38 @@ impl Environment {
         };
         #[cfg(not(target_os = "macos"))]
         let window_icon = Some(icon);
-        let window = Some(Box::new(window::Window::new(
-            &format!(
-                "touchHLE {}{}{}",
-                super::branding(),
-                if super::branding().is_empty() {
-                    ""
-                } else {
-                    " "
-                },
-                super::VERSION
-            ),
-            window_icon,
-            launch_image,
-            &options,
-        )?));
+        let window = if options.headless {
+            None
+        } else {
+            Some(Box::new(window::Window::new(
+                &format!(
+                    "{} {}{}{}",
+                    super::DISPLAY_NAME,
+                    super::branding(),
+                    if super::branding().is_empty() {
+                        ""
+                    } else {
+                        " "
+                    },
+                    super::VERSION
+                ),
+                window_icon,
+                launch_image,
+                &options,
+                /* is_app_picker: */ true,
+            )?))
+        };
 
         let mut mem = mem::Mem::new();
+        let heap_cap = match options.memory_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => default_guest_heap_cap(
+                window
+                    .as_ref()
+                    .map_or(DeviceFamily::iPhone3GS, |window| window.device_family()),
+            ),
+        };
+        mem.set_memory_limit(Some(heap_cap));
 
         let bins = Vec::new();
 
@@ -1195,11 +1288,15 @@ impl Environment {
         let main_thread = Thread {
             active: true,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: None,
             host_context: None,
             stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=mem::Mem::MAIN_THREAD_STACK_HIGH_END),
+            owns_stack: false,
+            signals: Default::default(),
             thread_local_framework_state: Default::default(),
+            direct_guest_call: false,
         };
 
         let mut env = Environment {
@@ -1232,9 +1329,14 @@ impl Environment {
             cpu_error_bypass_total: 0,
             cpu_error_bypass_last_lr: None,
             cpu_error_bypass_lr_count: 0,
+            cpu_error_bypass_last_pc: None,
+            cpu_error_bypass_pc_count: 0,
+            last_deliberate_trap_bypass: None,
             cpu_skipped_instruction_sites: HashMap::new(),
             guest_termination_requested: None,
+            interrupted_main_context: None,
             missing_unity_player_archive: None,
+            leaf_call_panic: None,
             guest_control_flow_redirected: false,
             host_to_guest_stack_frames: Vec::new(),
             trainer: crate::trainer::Trainer::new(false),
@@ -1253,6 +1355,13 @@ impl Environment {
         }
 
         env.cpu.set_cpsr(cpu::Cpu::CPSR_USER_MODE);
+
+        // The quick menu and the "Bind buttons" overlay belong to games, not
+        // to the picker's own screen.
+        if !env.options.headless {
+            crate::quick_menu::disable();
+            crate::button_bind::disable();
+        }
 
         // GDB server setup would be done here, but there's no need for it.
 
@@ -1303,9 +1412,14 @@ impl Environment {
             cpu_error_bypass_total: 0,
             cpu_error_bypass_last_lr: None,
             cpu_error_bypass_lr_count: 0,
+            cpu_error_bypass_last_pc: None,
+            cpu_error_bypass_pc_count: 0,
+            last_deliberate_trap_bypass: None,
             cpu_skipped_instruction_sites: HashMap::new(),
             guest_termination_requested: None,
+            interrupted_main_context: None,
             missing_unity_player_archive: None,
+            leaf_call_panic: None,
             guest_control_flow_redirected: false,
             host_to_guest_stack_frames: Vec::new(),
             trainer: crate::trainer::Trainer::new(false),
@@ -1360,15 +1474,31 @@ impl Environment {
     /// headless mode.
     pub fn window(&self) -> &window::Window {
         self.window.as_ref().expect(
-            "Tried to do something that needs a window, but touchHLE is running in headless mode!",
+            "Tried to do something that needs a window, but HyperHLE is running in headless mode!",
         )
+    }
+
+    /// The emulated device family, also available in headless mode.
+    ///
+    /// Many UIKit/Foundation getters (e.g. `+[UIDevice model]`,
+    /// `+[UIDevice systemVersion]`, `uname()`) only need the device family,
+    /// not the window. They must not go through [Self::window] because that
+    /// panics when there is no window: headless sessions (and TestApp) call
+    /// these APIs all the time, and a host panic kills the guest even though
+    /// the call is perfectly answerable. `--device-family` is resolved into
+    /// `Options::device_family` before the guest starts, so this always has a
+    /// sensible answer.
+    pub fn device_family(&self) -> DeviceFamily {
+        self.options
+            .device_family
+            .unwrap_or(DeviceFamily::iPhone3GS)
     }
 
     /// Get a mutable reference to the window. Panics if touchHLE is running
     /// in headless mode.
     pub fn window_mut(&mut self) -> &mut window::Window {
         self.window.as_mut().expect(
-            "Tried to do something that needs a window, but touchHLE is running in headless mode!",
+            "Tried to do something that needs a window, but HyperHLE is running in headless mode!",
         )
     }
 
@@ -1404,6 +1534,12 @@ impl Environment {
         // very first frame.
         let _ = FIRST_SEEN_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
         let since_present = match crate::gles::present::ms_since_last_present() {
+            // A compositor can repeatedly swap an unchanged splash or gray
+            // layer while the game's startup callback is stuck. Capture all
+            // thread states independently of swaps when explicitly requested.
+            _ if crate::env_flag_cached!("TOUCHHLE_TRACE_GUEST_THREADS") => {
+                now.saturating_sub(FIRST_SEEN_MS.load(Ordering::Relaxed))
+            }
             // A frame has been presented: stall = >3s since the last one.
             Some(ms) if ms >= 3000 => ms,
             Some(_) => return,
@@ -1431,7 +1567,17 @@ impl Environment {
             regs[abi::FRAME_POINTER],
             regs[cpu::Cpu::SP],
         );
+        for (tid, thread) in self.threads.iter().enumerate() {
+            if thread.active {
+                echo_no_panic!(
+                    "STALL-DIAG thread #{} blocked_by={:?}",
+                    tid,
+                    thread.blocked_by
+                );
+            }
+        }
         self.stack_trace_all();
+        crate::objc::dump_stall_diag_messages(self);
     }
 
     fn dump_all_regs(&self) {
@@ -1579,54 +1725,54 @@ impl Environment {
         start_routine: abi::GuestFunction,
         user_data: mem::MutVoidPtr,
         stack_size: GuestUSize,
+        stack_base: Option<MutVoidPtr>,
     ) -> ThreadId {
-        let stack_alloc = self.mem.alloc(stack_size);
+        let stack_alloc = stack_base.unwrap_or_else(|| self.mem.alloc(stack_size));
         let stack_high_addr = stack_alloc.to_bits() + stack_size;
         assert!(stack_high_addr.is_multiple_of(4));
 
         let thread_stack =
             DefaultStack::new(16 * 1024 * 1024).expect("failed to allocate guest coroutine stack");
         let thread_routine =
-            Coroutine::with_stack(thread_stack, move |yielder, mut env: Environment| {
+            Coroutine::with_stack(thread_stack, move |yielder, env: Environment| {
                 log_dbg!(
-                    "touchHLE: guest worker thread now running (start_routine={:#x})",
+                    "HyperHLE: guest worker thread now running (start_routine={:#x})",
                     start_routine.addr_with_thumb_bit()
                 );
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    env.with_yielder(yielder, move |env| {
-                        let regs = env.cpu.regs_mut();
-                        regs[cpu::Cpu::LR] = env.dyld.thread_exit_routine().addr_with_thumb_bit();
-                        regs[cpu::Cpu::SP] = stack_high_addr;
-                        regs[0] = user_data.to_bits();
+                run_guest_coroutine(yielder, env, move |env| {
+                    let regs = env.cpu.regs_mut();
+                    regs[cpu::Cpu::LR] = env.dyld.thread_exit_routine().addr_with_thumb_bit();
+                    regs[cpu::Cpu::SP] = stack_high_addr;
+                    regs[0] = user_data.to_bits();
 
-                        env.cpu.set_cpsr(
-                            cpu::Cpu::CPSR_USER_MODE
-                                | ((start_routine.is_thumb() as u32) * cpu::Cpu::CPSR_THUMB),
-                        );
-                        let return_value: mem::MutVoidPtr =
-                            start_routine.call_from_host(env, (user_data,));
-                        let curr_thread = &mut env.threads[env.current_thread];
-                        curr_thread.return_value = Some(return_value);
-                        env.exit_if_last_thread();
-                        env.threads[env.current_thread].active = false;
-                    });
-                }));
-                if let Err(e) = res {
-                    let panic_cell = env.panic_cell.clone();
-                    panic_cell.set(Some(env));
-                    std::panic::resume_unwind(e);
-                }
-                env
+                    env.cpu.set_cpsr(
+                        cpu::Cpu::CPSR_USER_MODE
+                            | ((start_routine.is_thumb() as u32) * cpu::Cpu::CPSR_THUMB),
+                    );
+                    let return_value: mem::MutVoidPtr =
+                        start_routine.call_from_host(env, (user_data,));
+                    if !env.is_guest_termination_requested() {
+                        libc::pthread::key::cleanup_thread_tsd(env);
+                    }
+                    let curr_thread = &mut env.threads[env.current_thread];
+                    curr_thread.return_value = Some(return_value);
+                    env.exit_if_last_thread();
+                    env.threads[env.current_thread].active = false;
+                })
             });
 
         self.threads.push(Thread {
             active: true,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: Some(Box::new(cpu::CpuContext::new())),
             host_context: Some(thread_routine),
             stack: Some(stack_alloc.to_bits()..=(stack_high_addr - 1)),
+            owns_stack: stack_base.is_none(),
+            signals: self.threads[self.current_thread].signals.inherit_mask(),
             thread_local_framework_state: Default::default(),
+            direct_guest_call: false,
         });
 
         let new_thread_id = self.threads.len() - 1;
@@ -1646,6 +1792,7 @@ impl Environment {
     /// they return back to the main run loop ([Environment::run]) should set
     /// `tail_call`.
     pub fn sleep(&mut self, duration: Duration) {
+        let _profile = crate::runtime_profile::scope(self.current_thread, "host.sleep");
         log_dbg!(
             "Thread {} is going to sleep for {:?}.",
             self.current_thread,
@@ -1737,37 +1884,17 @@ impl Environment {
     /// execution of the current host thread (if the semaphore is
     /// currently at 0).
     pub fn sem_decrement(&mut self, sem: MutPtr<sem_t>, wait_on_lock: bool) -> bool {
-        let Some(host_sem_rc) = self.libc_state.semaphore.open_semaphores.get_mut(&sem) else {
-            // The guest called sem_wait/sem_trywait on an uninitialised or
-            // already-destroyed semaphore. POSIX/Apple document this as an
-            // `EINVAL` failure of the wait, so we report failure to the caller
-            // (which sets errno) instead of aborting the whole process.
-            log!(
-                "Warning: sem_decrement called on unknown semaphore {:?}; \
-                 failing without blocking (guest likely waited on an \
-                 uninitialised or destroyed semaphore).",
-                sem
-            );
+        if wait_on_lock {
+            return self.wait_semaphore(sem, None, None) == libc::semaphore::WaitResult::Acquired;
+        }
+        let Some(host_sem) = self.libc_state.semaphore.open_semaphores.get(&sem) else {
             return false;
         };
-        let mut host_sem = (*host_sem_rc).borrow_mut();
-
-        if host_sem.value > 0 {
-            host_sem.value -= 1;
-            return true;
-        }
-
-        if !wait_on_lock {
-            log_dbg!(
-                "sem_decrement: semaphore {:?} attempted decrement without waiting, failed",
-                sem,
-            );
+        let mut host_sem = host_sem.borrow_mut();
+        if host_sem.value <= 0 {
             return false;
         }
-        host_sem.waiting.insert(self.current_thread);
-        std::mem::drop(host_sem);
-        // The scheduler will decrement the semaphore value when it unblocks.
-        self.yield_thread(ThreadBlock::Semaphore(sem));
+        host_sem.value -= 1;
         true
     }
 
@@ -1789,14 +1916,9 @@ impl Environment {
             );
             return false;
         };
-        let mut host_sem = (*host_sem_rc).borrow_mut();
-
-        host_sem.value += 1;
-        log_dbg!(
-            "sem_increment: semaphore {:?} is now {}",
-            sem,
-            host_sem.value
-        );
+        host_sem_rc
+            .borrow_mut()
+            .signal(&self.guest_clock, libc::semaphore::Signal::One);
         true
     }
 
@@ -1892,6 +2014,67 @@ impl Environment {
 
     /// Run the emulator. This is the main loop and won't return until app exit.
     /// Only `main.rs` should call this.
+    /// Applies the batch of changes the quick menu collected while its panel
+    /// was open.
+    ///
+    /// Everything lands here at once, on purpose: FPS and RAM limits,
+    /// performance display and trainer should not change while the panel is
+    /// still being edited.
+    fn apply_quick_menu(&mut self, applied: &crate::quick_menu::Applied) {
+        self.options.performance_overlay_enabled = applied.perf_display;
+        self.options.fps_limit = applied.fps_limit;
+        self.options.memory_limit_mb = applied.memory_limit_mb;
+        if let Some(window) = self.window.as_mut() {
+            window.set_show_fps_counter(applied.perf_display);
+        }
+        let cap = match applied.memory_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => default_guest_heap_cap(
+                self.window
+                    .as_ref()
+                    .map_or(DeviceFamily::iPhone3GS, |window| window.device_family()),
+            ),
+        };
+        self.mem.set_memory_limit(Some(cap));
+        self.trainer.set_enabled(applied.trainer);
+        log!(
+            "Quick menu applied: performance display {}, FPS limit {}, RAM limit {} MiB, trainer {}.",
+            if applied.perf_display { "on" } else { "off" },
+            applied
+                .fps_limit
+                .map_or_else(|| "off".to_string(), |fps| format!("{fps:.0}")),
+            cap / (1024 * 1024),
+            if applied.trainer { "on" } else { "off" }
+        );
+    }
+
+    /// Deliver a user-requested shutdown on the guest main thread. Its
+    /// interrupted call stays parked while callbacks can wait for worker
+    /// threads (for example, to finish saving a world).
+    fn begin_return_to_picker(&mut self, current_context: &mut HostContext) -> bool {
+        if self.interrupted_main_context.is_some() {
+            return true;
+        }
+        if !self.threads[0].active {
+            return false;
+        }
+        let stack = DefaultStack::new(16 * 1024 * 1024)
+            .expect("failed to allocate UIKit shutdown coroutine stack");
+        let shutdown = Coroutine::with_stack(stack, |yielder, env: Environment| {
+            run_guest_coroutine(yielder, env, |env| {
+                crate::frameworks::uikit::ui_application::prepare_for_termination(env);
+                env.request_guest_termination(GuestTermination::ReturnToPicker);
+            })
+        });
+        let mut interrupted = Some(std::mem::replace(current_context, shutdown));
+        if self.current_thread != 0 {
+            self.switch_thread(&mut interrupted, 0);
+        }
+        self.interrupted_main_context = interrupted;
+        self.threads[0].blocked_by = ThreadBlock::NotBlocked;
+        true
+    }
+
     pub(crate) fn run(mut self) -> Option<GuestTermination> {
         let mut curr_host_context = self.threads[0].host_context.take().unwrap();
         let panic_cell = self.panic_cell.clone();
@@ -1904,6 +2087,21 @@ impl Environment {
                 assert!(thread.host_context.is_none());
                 thread.host_context = Some(curr_host_context);
                 return None;
+            }
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if !self.is_app_picker
+                && self.interrupted_main_context.is_none()
+                && self
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.close_requested())
+            {
+                echo!("Game window closed; saving app state before returning to the app picker.");
+                if !self.begin_return_to_picker(&mut curr_host_context) {
+                    self.threads[self.current_thread].host_context = Some(curr_host_context);
+                    return Some(GuestTermination::ReturnToPicker);
+                }
             }
 
             if stepping {
@@ -1938,13 +2136,17 @@ impl Environment {
                 // timers, audio callbacks) precise while retaining the
                 // overhead win in long busy stretches, fall back to the
                 // smaller batch whenever any thread has an imminent wake-up.
+                let scan_now = Instant::now();
+                let scan_deadline = scan_now + Duration::from_millis(10);
                 let imminent_wakeup = self.threads.iter().any(|thread| {
                     let deadline = match thread.blocked_by {
                         ThreadBlock::Sleeping(due) => Some(due),
-                        ThreadBlock::GuestSleeping(due) => Some(self.guest_clock.host_deadline(due)),
+                        ThreadBlock::GuestSleeping(due) | ThreadBlock::TimedMutex(_, due) => Some(self.guest_clock.host_deadline_at(due, scan_now)),
+                        ThreadBlock::Semaphore(ref waiter) => waiter.deadline.map(|due| self.guest_clock.host_deadline_at(due, scan_now)),
+                        ThreadBlock::LinuxFutex(ref waiter) => waiter.deadline.map(|due| self.guest_clock.host_deadline_at(due, scan_now)),
                         _ => None,
                     };
-                    deadline.is_some_and(|due| due < Instant::now() + Duration::from_millis(10))
+                    deadline.is_some_and(|due| due < scan_deadline)
                 });
                 self.remaining_ticks = Some(if imminent_wakeup {
                     100_000
@@ -1960,6 +2162,17 @@ impl Environment {
                     Some(self.bundle.bundle_identifier()),
                     &self.objc,
                 );
+            }
+            // Edits the quick menu collected while its panel was open, applied
+            // as one batch now that it has closed.
+            if let Some(applied) = crate::quick_menu::take_applied() {
+                self.apply_quick_menu(&applied);
+            }
+            if crate::quick_menu::take_exit_request() {
+                if !self.begin_return_to_picker(&mut curr_host_context) {
+                    self.threads[self.current_thread].host_context = Some(curr_host_context);
+                    return Some(GuestTermination::ReturnToPicker);
+                }
             }
             if let Some(speed) = crate::trainer_ui::take_speed_request() {
                 self.guest_clock.set_speed(speed);
@@ -2023,11 +2236,13 @@ impl Environment {
                 };
                 self = env;
                 self.threads[self.current_thread].active = false;
-                let stack = self.threads[self.current_thread].stack.take().unwrap();
-                let stack: mem::MutVoidPtr = mem::Ptr::from_bits(*stack.start());
-                log_dbg!("Freeing thread {} stack {:?}", self.current_thread, stack);
-                // The main stack is a fixed mapping, not a heap allocation.
-                if self.current_thread != 0 {
+                let finished_thread = self.current_thread;
+                libc::pthread::key::release_thread_tsd(&mut self, finished_thread);
+                let thread = &mut self.threads[finished_thread];
+                let stack = thread.stack.take().unwrap();
+                if thread.owns_stack {
+                    let stack = mem::Ptr::from_bits(*stack.start());
+                    log_dbg!("Freeing thread {} stack {:?}", finished_thread, stack);
                     self.mem.free(stack);
                 }
                 None
@@ -2185,7 +2400,7 @@ impl Environment {
                 .enumerate()
                 .any(|(id, thread)| id != self.current_thread && thread.active)
         {
-            crate::libc::stdlib::exit(self, 0);
+            crate::libc::stdlib::exit_session(self, 0);
         }
     }
 
@@ -2201,6 +2416,22 @@ impl Environment {
     /// Whether a linked guest termination function has requested session end.
     pub(crate) fn is_guest_termination_requested(&self) -> bool {
         self.guest_termination_requested.is_some()
+    }
+
+    /// Whether the current thread is still inside the call chain in which a
+    /// deliberate guest trap (`udf`/`trap`/`bkpt`) was bypassed.
+    pub(crate) fn guest_trap_bypass_still_on_stack(&mut self) -> bool {
+        let Some((thread, trap_sp)) = self.last_deliberate_trap_bypass else {
+            return false;
+        };
+        if thread != self.current_thread {
+            return false;
+        }
+        if self.cpu.regs()[cpu::Cpu::SP] > trap_sp {
+            self.last_deliberate_trap_bypass = None;
+            return false;
+        }
+        true
     }
 
     /// Remember that Unity's mandatory serialized player archive is unavailable.
@@ -2245,9 +2476,33 @@ impl Environment {
         );
     }
 
+    /// The unavailable Unity player archive, if a resource probe found one.
+    pub(crate) fn missing_unity_player_archive(&self) -> Option<&str> {
+        self.missing_unity_player_archive.as_deref()
+    }
+
     /// Preserve a deliberate guest-PC redirect across linked-stub dispatch.
     pub(crate) fn note_guest_control_flow_redirect(&mut self) {
         self.guest_control_flow_redirected = true;
+    }
+
+    /// Whether the active linked host function redirected guest control flow.
+    pub(crate) fn is_guest_control_flow_redirected(&self) -> bool {
+        self.guest_control_flow_redirected
+    }
+
+    pub(crate) fn is_direct_guest_call(&self) -> bool {
+        self.threads
+            .get(self.current_thread)
+            .is_some_and(|thread| thread.direct_guest_call)
+    }
+
+    pub(crate) fn replace_direct_guest_call(&mut self, direct: bool) -> bool {
+        self.threads
+            .get_mut(self.current_thread)
+            .map_or(false, |thread| {
+                std::mem::replace(&mut thread.direct_guest_call, direct)
+            })
     }
 
     /// Mark a synthetic frame installed for a host-to-guest call.
@@ -2316,6 +2571,7 @@ impl Environment {
         self.threads[self.current_thread].host_context = old_context.take();
         *old_context = Some(new_host_ctx);
         self.current_thread = new_thread;
+        crate::runtime_profile::switch_thread(new_thread);
         self.set_tpidruro_for_current_thread();
     }
 
@@ -2380,18 +2636,7 @@ impl Environment {
         {
             return true;
         }
-        self.bins.iter().any(|bin| {
-            bin.sections.iter().any(|section| {
-                let is_code_section = section.type_ == mach_o::SectionType::SymbolStubs
-                    || matches!(
-                        &*section.name,
-                        "__text" | "__textcoal_nt" | "__stub_helper" | "__StaticInit"
-                    );
-                is_code_section
-                    && addr >= section.addr
-                    && addr.wrapping_sub(section.addr) < section.size
-            })
-        })
+        self.bins.iter().any(|bin| bin.is_code_address(addr))
     }
 
     /// Best-effort recovery for a guest that jumped into garbage: scan the
@@ -2405,8 +2650,12 @@ impl Environment {
     /// skips whatever the abandoned call was supposed to do.
     fn validated_stack_return_address(&self, sp: u32) -> Option<(u32, u32)> {
         const MAX_SCAN_WORDS: u32 = 64;
+        let stack = self.threads[self.current_thread].stack.as_ref()?;
         let mut addr = sp;
         for _ in 0..MAX_SCAN_WORDS {
+            if !stack.contains(&addr) || addr.checked_add(3)? > *stack.end() {
+                return None;
+            }
             let word = self.read_guest_u32_fallible(addr)?;
             let candidate = word & !1;
             if self.is_guest_code_address(candidate)
@@ -2775,13 +3024,15 @@ impl Environment {
                 self.cpu_error_bypass_count = 0;
                 self.cpu_error_bypass_last_lr = None;
                 self.cpu_error_bypass_lr_count = 0;
+                self.cpu_error_bypass_last_pc = None;
+                self.cpu_error_bypass_pc_count = 0;
             }
         }
     }
 
     #[cold]
-    /// Let the debugger handle a CPU error. Without one, use bounded
-    /// best-effort recovery for guest traps; unhandled cases panic.
+    /// Let the debugger handle a CPU error. GUI sessions can recover guest
+    /// traps without one; headless sessions panic after instruction emulation.
     fn debug_cpu_error(&mut self, error: cpu::CpuError) {
         let is_thumb = (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0;
         // The instruction length this code historically *assumed*: 2 bytes in
@@ -2888,6 +3139,7 @@ impl Environment {
                 // and advance PC like the desktop path effectively does.
                 if is_undefined_instruction
                     && cfg!(target_os = "android")
+                    && !self.options.headless
                     && (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0
                 {
                     match pc {
@@ -2983,6 +3235,9 @@ impl Environment {
                         if start & 1 != 0 {
                             continue;
                         }
+                        if self.options.headless && start != fault_pc {
+                            continue;
+                        }
 
                         let hw1: u16 = self.mem.read(mem::ConstPtr::<u16>::from_bits(start));
                         let hw2: u16 = self
@@ -2994,7 +3249,8 @@ impl Environment {
                         // after the constant-load clusters. Do not fake-return
                         // from the whole function; advance past the trapped
                         // 32-bit instruction and let scene setup continue.
-                        if std::env::var_os("TOUCHHLE_POTATO_ANDROID_THUMB2_COMPAT").is_some()
+                        if !self.options.headless
+                            && std::env::var_os("TOUCHHLE_POTATO_ANDROID_THUMB2_COMPAT").is_some()
                             && matches!(hw1 & 0xfe00, 0xec00 | 0xee00)
                         {
                             log_no_panic!(
@@ -3062,12 +3318,43 @@ impl Environment {
                     }
                 }
 
+                // Actual instruction emulation is allowed above, but automated
+                // runs must surface traps instead of inventing a guest return.
+                if self.options.headless {
+                    panic!("Error during CPU execution: {error:?}");
+                }
+
                 // ---- Generic guest-trap recovery ----
                 //
                 // From here on use dynarmic's exact fault address; the legacy
                 // `pc` above may point into the middle of a Thumb-2 encoding.
                 let pc = fault_pc;
                 let trap_kind = self.classify_guest_trap(pc, is_thumb, instruction_len);
+
+                if matches!(trap_kind, GuestTrapKind::OutsideCode)
+                    && (lr & !1) < self.mem.null_segment_size().max(1)
+                {
+                    if let Some(frame) = self.validated_guest_frame_record() {
+                        self.apply_guest_trap_recovery(
+                            GuestTrapRecovery::UnwindFrame {
+                                frame,
+                                reason: "the return register points into the null page",
+                            },
+                            pc,
+                            instruction_len,
+                        );
+                    } else {
+                        log_no_panic!(
+                            "Guest {error:?} at {pc:#x} has no return frame and LR={lr:#x} \
+                             points into the null page."
+                        );
+                        self.stack_trace_current();
+                        self.request_guest_termination(GuestTermination::Signal(
+                            libc::signal::SIGILL,
+                        ));
+                    }
+                    return;
+                }
 
                 // A real instruction in a code section that dynarmic simply
                 // could not decode (unsupported/unimplemented encoding) is
@@ -3199,6 +3486,37 @@ impl Environment {
                     1
                 };
 
+                // Count consecutive bypasses at the same faulting PC too. A
+                // guest that calls through one bad function pointer bounces
+                // back to the *same* bogus address from many different return
+                // sites: every `(pc, lr)` pair is new, so `count` stays 1, and
+                // LR differs each time, so `lr_count` stays 1 as well. Neither
+                // counter escalates and the guest keeps jumping until it
+                // wanders into data and dynarmic aborts the host process while
+                // compiling a block there (RetroArch, wild PC 0x4000 reached
+                // from eight different scripts, then 0x100000).
+                let pc_count = if self.cpu_error_bypass_last_pc == Some(pc) {
+                    self.cpu_error_bypass_pc_count = self.cpu_error_bypass_pc_count.saturating_add(1);
+                    self.cpu_error_bypass_pc_count
+                } else {
+                    self.cpu_error_bypass_last_pc = Some(pc);
+                    self.cpu_error_bypass_pc_count = 1;
+                    1
+                };
+                // Bypasses at one PC before the emulator stops trusting
+                // "return to LR" for it.
+                const PC_BYPASS_LIMIT: u32 = 4096;
+                if pc_count >= PC_BYPASS_LIMIT {
+                    panic!(
+                        "{error:?} bypass returned from PC={:#x} {} times in a row \
+                         (most recent LR {:#x}); giving up to avoid hanging. The \
+                         guest keeps jumping to one bogus address from many \
+                         different call sites — usually a function pointer that \
+                         points at an image header or a data blob.",
+                        pc, pc_count, lr
+                    );
+                }
+
                 if lr_count >= LR_BYPASS_LIMIT {
                     panic!(
                         "{error:?} bypass faked a return to LR={:#x} \
@@ -3252,6 +3570,10 @@ impl Environment {
                 // so only the dynamic escalation applies on top of the legacy
                 // branch-to-LR.
                 const UNWIND_AFTER_REPEATS: u32 = 4;
+                if let GuestTrapKind::DeliberateTrap { .. } = trap_kind {
+                    let sp = self.cpu.regs()[cpu::Cpu::SP];
+                    self.last_deliberate_trap_bypass = Some((self.current_thread, sp));
+                }
                 // Number of wild-PC bypasses after which "fake return to LR"
                 // is assumed to be the thing keeping the guest stuck.
                 const WILD_PC_UNWIND_AFTER: u32 = 32;
@@ -3287,7 +3609,7 @@ impl Environment {
                         }
                     }
                     GuestTrapKind::OutsideCode | GuestTrapKind::ExecutionInData { .. }
-                        if count >= UNWIND_AFTER_REPEATS =>
+                        if count.max(pc_count) >= UNWIND_AFTER_REPEATS =>
                     {
                         match self.validated_guest_frame_record() {
                             Some(frame) => GuestTrapRecovery::UnwindFrame {
@@ -3449,7 +3771,9 @@ impl Environment {
             // guest instruction stores through NULL, so report it and carry
             // on: the store already reached the null page, and later nil
             // writes are absorbed without probing again.
-            if matches!(error, cpu::CpuError::MemoryError) && crate::mem::null_write_probe_pending()
+            if !self.options.headless
+                && matches!(error, cpu::CpuError::MemoryError)
+                && crate::mem::null_write_probe_pending()
             {
                 crate::mem::null_write_probe_clear();
                 log_no_panic!(
@@ -3558,7 +3882,12 @@ impl Environment {
                                     );
                                 }
                             }
-                            f.call_from_guest(self);
+                            let previous_origin = self.replace_direct_guest_call(true);
+                            {
+                                let _profile = crate::runtime_profile::scope(self.current_thread, self.dyld.svc_symbol(svc));
+                                f.call_from_guest(self);
+                            }
+                            self.replace_direct_guest_call(previous_origin);
 
                             let guest_control_flow_redirected =
                                 std::mem::take(&mut self.guest_control_flow_redirected);
@@ -3600,7 +3929,17 @@ impl Environment {
                             }
                             ThreadNextAction::Continue
                         } else {
-                            self.cpu.regs_mut()[cpu::Cpu::PC] = svc_pc;
+                            // Returning None only means "restart" for the lazy
+                            // linker: it rewrote the trapping stub, so the SVC
+                            // must be re-executed. Any other unhandled id is a
+                            // stray `svc` from guest code, and rewinding PC
+                            // would trap on it forever, so skip past it (the
+                            // CPU has already advanced PC past the SVC).
+                            let lazy_link = svc & !dyld::Dyld::SVC_LAZY_LINK_RET_FLAG
+                                == dyld::Dyld::SVC_LAZY_LINK;
+                            if lazy_link {
+                                self.cpu.regs_mut()[cpu::Cpu::PC] = svc_pc;
+                            }
                             ThreadNextAction::Continue
                         }
                     }
@@ -3631,6 +3970,50 @@ impl Environment {
             }
             cpu::CpuState::Error(e) => ThreadNextAction::DebugCpuError(e),
         }
+    }
+
+    #[inline]
+    fn record_host_call_for_diagnostics(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        LAST_HOST_CALL_THREAD.store(self.current_thread as u32, Relaxed);
+        for (slot, &reg) in LAST_HOST_CALL_REGS.iter().zip(self.cpu.regs()) {
+            slot.store(reg, Relaxed);
+        }
+    }
+
+    /// Whether [Self::try_leaf_call] may be used. Debugging facilities that
+    /// need to see every host call use the general path.
+    fn leaf_calls_enabled(&self) -> bool {
+        self.gdb_server.is_none()
+            && self.options.zero_stack_after_guest_to_host_call.is_none()
+            && dyld::TRACE_HOST_CALLS.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
+    /// Run the host function called by `svc` while the JIT is executing, if
+    /// it is one of [dyld::leaf_calls]. Returns [false] if the call has to be
+    /// made by [Self::handle_cpu_state] instead; nothing has happened then.
+    pub(crate) fn try_leaf_call(&mut self, svc: u32) -> bool {
+        let Some((symbol, f, _leaf)) = self.dyld.leaf_call(svc) else {
+            return false;
+        };
+
+        self.cpu_error_bypass_last_lr = None;
+        self.cpu_error_bypass_lr_count = 0;
+        dyld::Dyld::record_host_call_symbol(symbol);
+        self.record_host_call_for_diagnostics();
+        let _profile = crate::runtime_profile::scope(self.current_thread, symbol);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.call_from_guest(self);
+        }));
+        if let Err(payload) = res {
+            self.leaf_call_panic = Some(payload);
+            return false;
+        }
+        if svc & dyld::Dyld::SVC_LAZY_LINK_RET_FLAG != 0 {
+            let lr = self.cpu.regs()[cpu::Cpu::LR];
+            self.cpu.branch(GuestFunction::from_addr_with_thumb_bit(lr));
+        }
+        true
     }
 
     fn run_inner(&mut self) {
@@ -3670,9 +4053,32 @@ impl Environment {
                 .remaining_ticks
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
-                let state = self
-                    .cpu
-                    .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
+                if self
+                    .libc_state
+                    .signal
+                    .has_deliverable_signal(&self.threads[initial_thread].signals)
+                {
+                    libc::signal::deliver_pending_signals(self);
+                    if self.is_guest_termination_requested() {
+                        return;
+                    }
+                }
+                let state = {
+                    let _profile = crate::runtime_profile::scope(self.current_thread, "guest.cpu");
+                    match self.remaining_ticks {
+                        Some(mut ticks) if self.leaf_calls_enabled() => {
+                            let state = cpu::Cpu::run_with_leaf_calls(self, &mut ticks);
+                            self.remaining_ticks = Some(ticks);
+                            state
+                        }
+                        _ => self
+                            .cpu
+                            .run_or_step(&mut self.mem, self.remaining_ticks.as_mut()),
+                    }
+                };
+                if let Some(payload) = self.leaf_call_panic.take() {
+                    std::panic::resume_unwind(payload);
+                }
                 let diag_pc = self.cpu.regs()[crate::cpu::Cpu::PC];
                 std::sync::atomic::AtomicU32::store(
                     &crate::environment::LAST_GUEST_PC,
@@ -3827,6 +4233,9 @@ impl Environment {
                     ThreadNextAction::ReturnToHost => return,
                     ThreadNextAction::DebugCpuError(e) => {
                         self.debug_cpu_error(e);
+                        if self.is_guest_termination_requested() {
+                            return;
+                        }
                     }
                 }
                 if self.remaining_ticks.is_none() {
@@ -3847,8 +4256,28 @@ impl Environment {
             self.current_thread,
             thread_block
         );
+        let thread_id = self.current_thread;
+        self.threads[thread_id].blocked_by = thread_block;
+        loop {
+            self.suspend_current_thread();
+            if !self.threads[thread_id].is_blocked() {
+                return;
+            }
+
+            // The scheduler resumed this coroutine to run a signal handler.
+            // Keep the original wait registered so a notification during the
+            // handler can still wake it, even if the handler also suspends.
+            let wait = std::mem::replace(
+                &mut self.threads[thread_id].blocked_by,
+                ThreadBlock::NotBlocked,
+            );
+            libc::signal::deliver_pending_signals(self);
+            self.threads[thread_id].blocked_by = wait;
+        }
+    }
+
+    fn suspend_current_thread(&mut self) {
         unsafe {
-            self.threads[self.current_thread].blocked_by = thread_block;
             // The yielder is set up by `with_yielder` when a coroutine starts
             // executing this thread. If we ever reach `yield_thread` without
             // an active yielder (for example when host code invokes us
@@ -3893,7 +4322,6 @@ impl Environment {
                 }
             }
         }
-        assert!(!self.threads[self.current_thread].is_blocked());
     }
 
     /// Find the next thread to execute, and set it up to be switched to.
@@ -3906,9 +4334,20 @@ impl Environment {
         // we make sure that this works by immediately fufilling conditions
         // (relocking mutexes, decrementing semaphores, etc.)!
         loop {
+            libc::dispatch::ensure_worker_capacity(self);
+
+            // One host timestamp per scheduler pass: the wake-up comparisons
+            // below used to make 1-3 `clock_gettime` calls per blocked thread
+            // (per pass), which on old Android devices adds up to a measurable
+            // slice of every scheduler iteration. All deadline comparisons in
+            // this pass are millisecond-scale, so a single shared timestamp is
+            // just as correct.
             // Try to find a new thread to execute, starting with the thread
             // following the one currently executing.
-            let mut next_awakening: Option<Instant> = None;
+            let now = Instant::now();
+            let guest_now = self.guest_clock.now_at(now);
+            let wall_now = self.guest_clock.system_time_at(now);
+            let mut next_awakening = libc::dispatch::next_deadline_at(self, now);
             for i in 0..self.threads.len() {
                 let thread_id = (self.current_thread + 1 + i) % self.threads.len();
                 let candidate = &mut self.threads[thread_id];
@@ -3916,9 +4355,23 @@ impl Environment {
                 if !candidate.active {
                     continue;
                 }
+                let has_signal = self.libc_state.signal.has_deliverable_signal(&candidate.signals);
                 match candidate.blocked_by {
+                    ThreadBlock::Signal => {
+                        if has_signal {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                    }
+                    ThreadBlock::PipeRead(fd) => {
+                        if self.libc_state.posix_io.pipe_read_ready(fd) {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                    }
+
                     ThreadBlock::Sleeping(sleeping_until) => {
-                        if sleeping_until <= Instant::now() {
+                        if sleeping_until <= now {
                             log_dbg!("Thread {} finished sleeping.", thread_id);
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
@@ -3930,11 +4383,11 @@ impl Environment {
                         }
                     }
                     ThreadBlock::GuestSleeping(due) => {
-                        if due <= self.guest_clock.now() {
+                        if due <= guest_now {
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
                         }
-                        let host_due = self.guest_clock.host_deadline(due);
+                        let host_due = self.guest_clock.host_deadline_at(due, now);
                         next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
                     }
                     ThreadBlock::Mutex(mutex_id) => {
@@ -3945,38 +4398,42 @@ impl Environment {
                             return thread_id;
                         }
                     }
-                    ThreadBlock::Semaphore(sem) => {
-                        // The semaphore a thread is waiting on may have been
-                        // destroyed (e.g. sem_destroy / sem_close) while the
-                        // thread was still blocked. Rather than panicking, treat
-                        // a now-unknown semaphore as "the wait can no longer be
-                        // satisfied here" and wake the thread so it can return
-                        // from sem_wait (which fails with EINVAL) instead of
-                        // deadlocking or aborting the process.
-                        let Some(host_sem_rc) =
-                            self.libc_state.semaphore.open_semaphores.get_mut(&sem)
-                        else {
-                            log!(
-                                "Warning: thread {} was blocked on semaphore {:?} \
-                                 that no longer exists; waking it.",
-                                thread_id,
-                                sem
-                            );
+                    ThreadBlock::TimedMutex(mutex_id, due) => {
+                        if due <= guest_now {
+                            self.mutex_state.cancel_mutex_wait(mutex_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
-                        };
-                        let mut host_sem = (*host_sem_rc).borrow_mut();
-                        if host_sem.value > 0 {
-                            log_dbg!(
-                                "Thread {} has awaken on semaphore {:?} with value {}",
-                                thread_id,
-                                sem,
-                                host_sem.value
-                            );
-                            host_sem.value -= 1;
-                            host_sem.waiting.remove(&thread_id);
+                        }
+                        if self.mutex_state.mutex_can_be_locked_by(mutex_id, thread_id) {
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
+                            self.relock_unblocked_mutex_for_thread(thread_id, mutex_id);
+                            self.threads[thread_id].timed_mutex_acquired = true;
                             return thread_id;
+                        }
+                        let host_due = self.guest_clock.host_deadline_at(due, now);
+                        next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
+                    }
+                    ThreadBlock::Semaphore(ref waiter) => {
+                        if waiter.result_at(now).is_some() {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        if let Some(due) = waiter.deadline {
+                            let host_due = self.guest_clock.host_deadline_at(due, now);
+                            next_awakening =
+                                Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
+                        }
+                    }
+                    ThreadBlock::LinuxFutex(ref waiter) => {
+                        let interrupted = has_signal
+                            && self.libc_state.signal.interrupts_restartable_syscall(&candidate.signals);
+                        if waiter.is_ready(guest_now, interrupted) {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        if let Some(due) = waiter.deadline {
+                            let host_due = self.guest_clock.host_deadline_at(due, now);
+                            next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
                         }
                     }
                     ThreadBlock::Condition(cond, deadline) => {
@@ -4000,9 +4457,7 @@ impl Environment {
                             self.relock_unblocked_mutex_for_thread(thread_id, mutex);
                             return thread_id;
                         } else if let Some(deadline) = deadline {
-                            let time = SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap();
+                            let time = wall_now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
                             if deadline <= time {
                                 log_dbg!(
                                     "Thread {} is timed out on cond var {:?}.",
@@ -4047,7 +4502,7 @@ impl Environment {
                                 // Теперь эмулятор не упадет, а честно уснет до
                                 // этого момента.
                                 let remaining = deadline - time;
-                                let awakening = Instant::now() + remaining;
+                                let awakening = now + remaining;
                                 next_awakening = match next_awakening {
                                     None => Some(awakening),
                                     Some(other) => Some(other.min(awakening)),
@@ -4088,17 +4543,7 @@ impl Environment {
                     ThreadBlock::Suspended(cnt, _) => {
                         // Original enforced assertion
                         assert!(cnt > 0);
-                    }
-                    ThreadBlock::FileObjectLock(file_ptr) => {
-                        let acquired = self.libc_state.stdio.try_acquire_file_object_lock(
-                            &mut self.mem,
-                            file_ptr,
-                            thread_id,
-                        );
-                        if acquired {
-                            self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
-                            return thread_id;
-                        }
+                        continue;
                     }
                     ThreadBlock::KeymgrLock(key) => {
                         if self.libc_state.keymgr_processwide_ptr_is_unlocked(key) {
@@ -4106,6 +4551,11 @@ impl Environment {
                             return thread_id;
                         }
                     }
+                }
+                if has_signal {
+                    // The normal wake condition is unresolved. Leave the
+                    // wait in place and let the coroutine run the handler.
+                    return thread_id;
                 }
             }
 
@@ -4152,6 +4602,14 @@ impl Environment {
             .mem
             .alloc_and_write_cstr(self.fs.home_directory().as_str().as_bytes());
         self.env_vars.insert(b"HOME".to_vec(), home_value_cstr);
+        // iOS points TMPDIR at the app's writable tmp/ directory, with a
+        // trailing slash like confstr(_CS_DARWIN_USER_TEMP_DIR). SQLite's
+        // unixTempFileDir() and other POSIX code look here before falling
+        // back to "." (the read-only app bundle). See NSTemporaryDirectory:
+        // https://developer.apple.com/documentation/foundation/1409211-nstemporarydirectory
+        let tmp_dir = format!("{}/", self.fs.home_directory().join("tmp").as_str());
+        let tmp_value_cstr = self.mem.alloc_and_write_cstr(tmp_dir.as_bytes());
+        self.env_vars.insert(b"TMPDIR".to_vec(), tmp_value_cstr);
     }
 
     fn get_sorted_bin_indices(&self) -> Result<Vec<usize>, String> {
@@ -4159,7 +4617,7 @@ impl Environment {
             .bins
             .iter()
             .map(|bin| BinaryDependencyNode {
-                name: bin.name.clone(),
+                name: bin.loaded_path.clone(),
                 dependencies: bin.dynamic_libraries.clone(),
             })
             .collect();
@@ -4187,25 +4645,42 @@ impl Environment {
         // the coroutine boundary so it's ok.
         unsafe impl Send for WindowWrapper<'_> {}
 
-        const NO_WINDOW_MSG: &str =
-            "on_parent_stack_in_coroutine() was called while touchHLE is running in \
-             headless mode (no window). This function is only for code paths that \
-             need a real window (e.g. OpenGL ES, text input, dialogs); headless-safe \
-             callers must check env.window.is_none() first and skip the window-only \
-             work instead of routing through here.";
+        // A headless call here is a bug in a caller, so say which one: without
+        // this the panic names only this function and every caller is a
+        // suspect. `TOUCHHLE_TRACE_HEADLESS_CALLERS=1` adds a host backtrace.
+        fn no_window_msg() -> String {
+            let mut msg = String::from(
+                "on_parent_stack_in_coroutine() was called while touchHLE is running in \
+                 headless mode (no window). This function is only for code paths that \
+                 need a real window (e.g. OpenGL ES, text input, dialogs); headless-safe \
+                 callers must check env.window.is_none() first and skip the window-only \
+                 work instead of routing through here.",
+            );
+            if crate::env_flag_cached!("TOUCHHLE_TRACE_HEADLESS_CALLERS") {
+                msg.push_str("\nCall stack:\n");
+                msg.push_str(&std::backtrace::Backtrace::force_capture().to_string());
+            }
+            msg
+        }
 
         if !self.yielder.is_null() {
             unsafe {
                 let yielder = self.yielder.as_ref().unwrap();
                 let wrapped = WindowWrapper {
-                    window: self.window.as_mut().expect(NO_WINDOW_MSG),
+                    window: self
+                        .window
+                        .as_mut()
+                        .unwrap_or_else(|| panic!("{}", no_window_msg())),
                 };
                 let res = yielder.on_parent_stack(|| {
                     let wrapped = wrapped;
                     wrapped.window.on_main_stack = true;
                     f(wrapped.window, self.options.as_mut())
                 });
-                self.window.as_mut().expect(NO_WINDOW_MSG).on_main_stack = false;
+                self.window
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("{}", no_window_msg()))
+                    .on_main_stack = false;
                 res
             }
         } else {
@@ -4213,7 +4688,7 @@ impl Environment {
                 w.on_main_stack = true;
             }
             f(
-                self.window.as_mut().expect(NO_WINDOW_MSG),
+                self.window.as_mut().unwrap_or_else(|| panic!("{}", no_window_msg())),
                 self.options.as_mut(),
             )
         }
@@ -4231,11 +4706,12 @@ impl Drop for Environment {
         if let Some(w) = self.window.as_mut() {
             w.on_main_stack = false;
         }
-        if self.threads.is_empty()
-            || self
-                .threads
-                .iter()
-                .all(|thread| thread.host_context.is_none())
+        if self.interrupted_main_context.is_none()
+            && (self.threads.is_empty()
+                || self
+                    .threads
+                    .iter()
+                    .all(|thread| thread.host_context.is_none()))
         {
             ENVIRONMENT_INSTANCE_EXISTS.store(false, std::sync::atomic::Ordering::SeqCst);
             return;
@@ -4243,6 +4719,13 @@ impl Drop for Environment {
         unsafe {
             let mut env = std::mem::replace(self, Environment::new_fake());
             let panic_cell = env.panic_cell.clone();
+            let interrupted = env.interrupted_main_context.take();
+            panic_cell.set(Some(env));
+            std::mem::drop(interrupted);
+            env = panic_cell.take().unwrap_or_else(|| {
+                log_no_panic!("Did not receive env from interrupted shutdown context!");
+                std::process::exit(-1)
+            });
             let threads_len = env.threads.len();
             for i in 0..threads_len {
                 let host_context = env.threads[i].host_context.take();
@@ -4356,6 +4839,195 @@ fn direct_call_is_consistent_with_fault(call_site: u32, target: u32, fault_pc: u
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::frameworks::foundation::ns_string;
+    use crate::objc::{class_addMethod, id, msg, msg_class, SEL};
+    use std::sync::Mutex;
+
+    static CALLBACKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn delegate_callback(env: &mut Environment, _: id, selector: SEL, application: id) {
+        assert_eq!(env.current_thread, 0);
+        let shared: id = msg_class![env; UIApplication sharedApplication];
+        assert_eq!(application, shared);
+        let name = selector.as_str(&env.mem).to_owned();
+        CALLBACKS.lock().unwrap().push(name.clone());
+        if name == "applicationWillTerminate:" {
+            // Re-entrancy must not deliver the lifecycle twice.
+            crate::frameworks::uikit::ui_application::prepare_for_termination(env);
+            let result = env.mem.alloc_and_write(mem::MutVoidPtr::null());
+            env.join_with_thread(1, result);
+            assert!(env.mem.read(result).is_null());
+            env.mem.free(result.cast_void());
+        }
+    }
+
+    fn notification_callback(env: &mut Environment, _: id, _: SEL, notification: id) {
+        assert_eq!(env.current_thread, 0);
+        let name: id = msg![env; notification name];
+        let object: id = msg![env; notification object];
+        let shared: id = msg_class![env; UIApplication sharedApplication];
+        assert_eq!(object, shared);
+        CALLBACKS
+            .lock()
+            .unwrap()
+            .push(ns_string::to_rust_string(env, name).into_owned());
+    }
+
+    fn save_worker(env: &mut Environment, _: mem::MutVoidPtr) -> mem::MutVoidPtr {
+        assert_eq!(env.current_thread, 1);
+        CALLBACKS
+            .lock()
+            .unwrap()
+            .push("save worker completed".to_owned());
+        mem::MutVoidPtr::null()
+    }
+
+    // UIKit calls the delegate before posting each notification. Apps can
+    // finish saving on worker threads before the environment is destroyed.
+    // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationwillterminate(_:)
+    #[test]
+    fn return_to_picker_delivers_main_thread_lifecycle_and_waits_for_save_worker() {
+        let _lock = ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        CALLBACKS.lock().unwrap().clear();
+        let options = options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = image::Image::from_pixels(1, 1, vec![0; 4]);
+        let mut env = Environment::new_without_app(options, icon).unwrap();
+        let class = env.objc.get_known_class("NSObject", &mut env.mem);
+        let types = env.mem.alloc_and_write_cstr(b"v@:@");
+        let delegate_imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[shutdown delegate test]",
+            &(delegate_callback as fn(&mut Environment, id, SEL, id)),
+        );
+        let notification_imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[shutdown observer test]",
+            &(notification_callback as fn(&mut Environment, id, SEL, id)),
+        );
+        for (name, imp) in [
+            ("applicationWillResignActive:", delegate_imp),
+            ("applicationWillTerminate:", delegate_imp),
+            ("recordShutdownNotification:", notification_imp),
+        ] {
+            let selector = env
+                .objc
+                .register_host_selector(name.to_owned(), &mut env.mem);
+            assert!(class_addMethod(
+                &mut env,
+                class,
+                selector,
+                imp.to_ptr(),
+                types.cast_const()
+            ));
+        }
+        let (delegate, application, center) = {
+            let env = &mut env;
+            let delegate: id = msg_class![env; NSObject new];
+            let application =
+                crate::frameworks::uikit::ui_application::create_test_application(env);
+            assert!(!application.is_null());
+            () = msg![env; application setDelegate:delegate];
+            let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+            (delegate, application, center)
+        };
+        let selector = env
+            .objc
+            .lookup_selector("recordShutdownNotification:")
+            .unwrap();
+        for name in [
+            "UIApplicationWillResignActiveNotification",
+            "UIApplicationWillTerminateNotification",
+        ] {
+            let name = ns_string::get_static_str(&mut env, name);
+            () = msg![&mut env; center addObserver:delegate selector:selector name:name object:application];
+        }
+        let worker = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[shutdown save worker test]",
+            &(save_worker as fn(&mut Environment, mem::MutVoidPtr) -> mem::MutVoidPtr),
+        );
+        assert_eq!(
+            env.new_thread(
+                worker,
+                mem::MutVoidPtr::null(),
+                mem::Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE,
+                None,
+            ),
+            1
+        );
+        let stack = DefaultStack::new(16 * 1024 * 1024).unwrap();
+        let mut original: HostContext =
+            Coroutine::with_stack(stack, |yielder, env: Environment| {
+                run_guest_coroutine(yielder, env, |env| {
+                    let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
+                    () = msg![env; run_loop run];
+                    panic!("interrupted guest execution resumed during shutdown");
+                })
+            });
+        env = match original.resume(env) {
+            corosensei::CoroutineResult::Yield(env) => env,
+            corosensei::CoroutineResult::Return(_) => panic!("guest did not suspend"),
+        };
+        assert!(env.begin_return_to_picker(&mut original));
+        env.threads[0].host_context = Some(original);
+        assert!(matches!(env.run(), Some(GuestTermination::ReturnToPicker)));
+        assert_eq!(
+            *CALLBACKS.lock().unwrap(),
+            [
+                "applicationWillResignActive:",
+                "UIApplicationWillResignActiveNotification",
+                "applicationWillTerminate:",
+                "save worker completed",
+                "UIApplicationWillTerminateNotification",
+            ]
+        );
+    }
+
+    /// Ordinary failures must leave the coroutine as errors, including when
+    /// the entry is isolated for Windows forced-unwind compatibility.
+    #[test]
+    fn guest_coroutine_preserves_panic_and_environment_ownership() {
+        let _lock = ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let options = options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = image::Image::from_pixels(1, 1, vec![0; 4]);
+        let env = Environment::new_without_app(options, icon).unwrap();
+        let panic_cell = env.panic_cell.clone();
+        let mut context: HostContext = Coroutine::new(|yielder, env: Environment| {
+            run_guest_coroutine(yielder, env, |env| {
+                env.cpu.regs_mut()[3] = 42;
+                panic!("intentional guest coroutine failure");
+            })
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.resume(env)));
+        let payload = match result {
+            Err(payload) => payload,
+            Ok(_) => panic!("guest coroutine failure was masked"),
+        };
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"intentional guest coroutine failure")
+        );
+        let recovered = panic_cell.take().expect("guest panic lost the environment");
+        assert!(recovered.options.headless);
+        assert!(recovered.yielder.is_null());
+        assert_eq!(recovered.cpu.regs()[3], 42);
+        drop(context);
+        drop(recovered);
+        assert!(panic_cell.take().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -4490,6 +5162,36 @@ mod guest_cpu_error_tests {
         assert!(!Environment::is_recoverable_guest_cpu_error(
             &cpu::CpuError::MemoryError
         ));
+    }
+}
+
+#[cfg(test)]
+mod heap_cap_tests {
+    use super::*;
+
+    /// The Default ceiling is derived from the RAM the Device model reports, so
+    /// two models that shipped with the same RAM must get the same ceiling.
+    /// The iPhone 5 and the iPhone 6 both have 1 GiB, and the iPhone 5 used to
+    /// report 512 MiB, which halved its ceiling alone.
+    #[test]
+    fn models_with_the_same_ram_get_the_same_default_ceiling() {
+        const MIB: GuestUSize = 1024 * 1024;
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone5), 512 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone6), 512 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone5c), 512 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone4), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone4s), 256 * MIB);
+        // Tiny models hit the floor rather than being asked to run in 64 MiB.
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone3GS), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPad3), 512 * MIB);
+        // The iPad 5 is an iPad6,11, not an iPad Air: 2 GiB of RAM.
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPad5), 1024 * MIB);
+        // The iPods are all below 1 GiB, so the floor, not half their RAM,
+        // decides their ceiling; none of them ends up with an unusable heap.
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch3), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch4), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch5), 256 * MIB);
     }
 }
 
@@ -4644,6 +5346,19 @@ mod dylib_sorting_tests {
             result.is_err(),
             "Sort should detect self-dependency as a cycle and return an error"
         );
+    }
+
+    #[test]
+    fn bundled_initializers_use_resolved_image_paths() {
+        let first = "/Apps/Game.app/Frameworks/First.framework/Common";
+        let second = "/Apps/Game.app/Frameworks/Second.framework/Common";
+        let graph = create_dylib_graph(&[
+            ("/Apps/Game.app/main", &[first]),
+            (first, &[second]),
+            (second, &[]),
+        ]);
+        let sorted = generate_binary_load_order(&graph).unwrap();
+        assert_eq!(sorted, [2, 1, 0]);
     }
 
     #[test]
