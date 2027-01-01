@@ -321,6 +321,31 @@ fn check_or_register_mutex(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>
     }
 }
 
+/// Whether [pthread_mutex_lock] can acquire `mutex` immediately without
+/// blocking (and therefore without leaving the JIT). Conservatively returns
+/// `false` for uninitialized, foreign, or unmapped mutexes so the general path
+/// handles registration/logging/waiting.
+pub(crate) fn can_lock_without_blocking(
+    env: &Environment,
+    mutex: MutPtr<pthread_mutex_t>,
+) -> bool {
+    let Some(bytes) = env
+        .mem
+        .get_bytes_fallible(mutex.cast_const().cast_void(), std::mem::size_of::<pthread_mutex_t>() as u32)
+    else {
+        return false;
+    };
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic != MAGIC_MUTEX {
+        return false;
+    }
+    let mutex_id = u64::from_le_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]);
+    env.mutex_state
+        .mutex_can_be_locked_by(mutex_id, env.current_thread)
+}
+
 pub fn pthread_mutex_lock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
     match check_or_register_mutex(env, mutex) {
         MutexLookup::Ready => {}
