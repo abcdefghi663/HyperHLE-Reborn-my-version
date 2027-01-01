@@ -58,8 +58,36 @@
 
 use super::ima4::decode_ima4;
 use super::symphonia_formats::SymphoniaDecodedToPcm;
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::panic::AssertUnwindSafe;
+use std::sync::{Mutex, OnceLock};
+
+struct CachedCaf {
+    raw: Vec<u8>,
+    pcm_bytes: Vec<u8>,
+    sample_rate: u32,
+    channels: u32,
+}
+
+struct CafCache {
+    entries: VecDeque<CachedCaf>,
+    total_pcm_bytes: usize,
+}
+
+const CAF_CACHE_MAX_ENTRIES: usize = 8;
+const CAF_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const CAF_CACHE_MIN_RAW_BYTES: usize = 16 * 1024;
+
+fn caf_cache() -> &'static Mutex<CafCache> {
+    static CACHE: OnceLock<Mutex<CafCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(CafCache {
+            entries: VecDeque::new(),
+            total_pcm_bytes: 0,
+        })
+    })
+}
 
 /// Decode the contents of a `.caf` file into 16-bit little-endian interleaved
 /// PCM, returning the same in-memory shape that [`SymphoniaDecodedToPcm`]
@@ -86,9 +114,60 @@ pub fn decode_caf_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPcm,
     // in `catch_unwind` so a panic there is converted into a graceful
     // fall-through to the next decoder instead of taking the whole emulator
     // down. We log so we can see *why* it failed in the next bug report.
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| decode_caf_to_pcm_inner(file)));
+    let raw_bytes = file.into_inner();
+    if raw_bytes.len() >= CAF_CACHE_MIN_RAW_BYTES {
+        if let Ok(mut cache) = caf_cache().lock() {
+            if let Some(pos) = cache
+                .entries
+                .iter()
+                .position(|e| e.raw.len() == raw_bytes.len() && e.raw.as_slice() == raw_bytes.as_slice())
+            {
+                let entry = cache.entries.remove(pos).unwrap();
+                let bytes = entry.pcm_bytes.clone();
+                let sample_rate = entry.sample_rate;
+                let channels = entry.channels;
+                cache.entries.push_back(entry);
+                log!(
+                    "caf_decoder: cache hit ({} bytes PCM, {} Hz, {} ch)",
+                    bytes.len(),
+                    sample_rate,
+                    channels
+                );
+                return Ok(SymphoniaDecodedToPcm {
+                    bytes,
+                    sample_rate,
+                    channels,
+                });
+            }
+        }
+    }
+
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| decode_caf_to_pcm_inner(&raw_bytes)));
     match result {
-        Ok(Ok(pcm)) => Ok(pcm),
+        Ok(Ok(pcm)) => {
+            if raw_bytes.len() >= CAF_CACHE_MIN_RAW_BYTES && pcm.bytes.len() <= CAF_CACHE_MAX_BYTES {
+                if let Ok(mut cache) = caf_cache().lock() {
+                    while cache.entries.len() >= CAF_CACHE_MAX_ENTRIES
+                        || cache.total_pcm_bytes.saturating_add(pcm.bytes.len()) > CAF_CACHE_MAX_BYTES
+                    {
+                        if let Some(evicted) = cache.entries.pop_front() {
+                            cache.total_pcm_bytes =
+                                cache.total_pcm_bytes.saturating_sub(evicted.pcm_bytes.len());
+                        } else {
+                            break;
+                        }
+                    }
+                    cache.total_pcm_bytes = cache.total_pcm_bytes.saturating_add(pcm.bytes.len());
+                    cache.entries.push_back(CachedCaf {
+                        raw: raw_bytes,
+                        pcm_bytes: pcm.bytes.clone(),
+                        sample_rate: pcm.sample_rate,
+                        channels: pcm.channels,
+                    });
+                }
+            }
+            Ok(pcm)
+        }
         Ok(Err(why)) => {
             log!("caf_decoder: refusing this CAF file: {}", why);
             Err(())
@@ -172,8 +251,8 @@ fn parse_caf(bytes: &[u8]) -> Result<(CafDescription, &[u8]), &'static str> {
     Ok((description.ok_or("missing CAF desc chunk")?, payload.ok_or("missing CAF data chunk")?))
 }
 
-fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPcm, &'static str> {
-    let (desc, audio_data) = parse_caf(file.get_ref())?;
+fn decode_caf_to_pcm_inner(raw_bytes: &[u8]) -> Result<SymphoniaDecodedToPcm, &'static str> {
+    let (desc, audio_data) = parse_caf(raw_bytes)?;
     log!(
         "caf_decoder: format_id={:?}, sample_rate={}, channels={}, bytes_per_packet={}, frames_per_packet={}, bits_per_channel={}, format_flags=0x{:x}",
         String::from_utf8_lossy(&desc.format_id),
@@ -224,27 +303,35 @@ fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPc
             }
             log!("Audio: CAF IMA4 decoding {} packet bytes", all_bytes.len());
 
+            let packet_count = all_bytes.len() / expected_packet_bytes;
+            if matches!(channels, 1 | 2) {
+                out_pcm.reserve(packet_count * 64 * channels as usize * 2);
+            }
             let mut sub_packets = all_bytes.chunks_exact(sub_packet_bytes);
             match channels {
                 1 => {
+                    let mut buf = [0u8; 64 * 2];
                     for sub in sub_packets.by_ref() {
                         let pcm: [i16; 64] = decode_ima4(sub.try_into().unwrap());
-                        for s in &pcm {
-                            out_pcm.extend_from_slice(&s.to_le_bytes());
+                        for (i, &s) in pcm.iter().enumerate() {
+                            buf[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
                         }
+                        out_pcm.extend_from_slice(&buf);
                     }
                 }
                 2 => {
+                    let mut buf = [0u8; 64 * 4];
                     while let Some(left) = sub_packets.next() {
                         let Some(right) = sub_packets.next() else {
                             break;
                         };
                         let l_pcm: [i16; 64] = decode_ima4(left.try_into().unwrap());
                         let r_pcm: [i16; 64] = decode_ima4(right.try_into().unwrap());
-                        for (l, r) in l_pcm.iter().zip(r_pcm.iter()) {
-                            out_pcm.extend_from_slice(&l.to_le_bytes());
-                            out_pcm.extend_from_slice(&r.to_le_bytes());
+                        for (i, (&l, &r)) in l_pcm.iter().zip(r_pcm.iter()).enumerate() {
+                            buf[i * 4..i * 4 + 2].copy_from_slice(&l.to_le_bytes());
+                            buf[i * 4 + 2..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
                         }
+                        out_pcm.extend_from_slice(&buf);
                     }
                 }
                 _ => return Err("IMA4 with >2 channels is not supported"),
@@ -273,6 +360,7 @@ fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPc
                 return Err("unsupported LPCM packet stride");
             }
             let complete_bytes = audio_data.len() / frame_bytes * frame_bytes;
+            out_pcm.reserve((complete_bytes / bytes_per_sample) * 2);
             {
                 for sample in audio_data[..complete_bytes].chunks_exact(bytes_per_sample) {
                     let mut buf = [0u8; 8];
@@ -343,6 +431,7 @@ fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPc
 
             {
                 let complete_bytes = audio_data.len() / channels as usize * channels as usize;
+                out_pcm.reserve(complete_bytes * 2);
                 for &byte in &audio_data[..complete_bytes] {
                     let s16 = ulaw_to_linear(byte);
                     out_pcm.extend_from_slice(&s16.to_le_bytes());
@@ -359,6 +448,7 @@ fn decode_caf_to_pcm_inner(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPc
 
             {
                 let complete_bytes = audio_data.len() / channels as usize * channels as usize;
+                out_pcm.reserve(complete_bytes * 2);
                 for &byte in &audio_data[..complete_bytes] {
                     let s16 = alaw_to_linear(byte);
                     out_pcm.extend_from_slice(&s16.to_le_bytes());
