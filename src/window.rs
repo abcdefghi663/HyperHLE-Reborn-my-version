@@ -52,14 +52,9 @@ fn should_attempt_android_angle(gles_native: bool, angle_unavailable: bool) -> b
 #[cfg(any(target_os = "android", test))]
 fn angle_backend_unsafe_on_power_vr_bxm_8_256(description: &str) -> bool {
     let description = description.to_ascii_lowercase();
-    if !description.contains("angle") {
-        return false;
-    }
-    if description.contains("vulkan") && description.contains("bxm-8-256") {
-        return true;
-    }
-    // Disable ANGLE on Adreno 610 to use the native OpenGL ES driver (matches v1.6.0).
-    description.contains("adreno") && description.contains("610")
+    description.contains("angle")
+        && description.contains("vulkan")
+        && description.contains("bxm-8-256")
 }
 
 #[cfg(test)]
@@ -1378,12 +1373,8 @@ impl Window {
 
         #[cfg(target_os = "android")]
         if angle_backend_unsafe_on_power_vr_bxm_8_256(&window.gl_driver_description) {
-            log!(
-                "[DIAG] Disabling ANGLE in favor of native OpenGL ES driver: {}",
-                window.gl_driver_description
-            );
             return Err(format!(
-                "ANGLE is disabled for this GPU in favor of the native OpenGL ES driver: {}",
+                "ANGLE's Vulkan backend is disabled for PowerVR BXM-8-256 after its startup crash: {}",
                 window.gl_driver_description
             ));
         }
