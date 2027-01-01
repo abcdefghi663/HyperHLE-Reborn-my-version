@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Number of warnings for Move/Up events naming an untracked finger (its Down
 /// never arrived). Proof of lost Downs in "swipes randomly dead" reports.
 static UNTRACKED_TOUCH_WARNS: AtomicUsize = AtomicUsize::new(8);
-static TOUCH_DIAG_REMAINING: AtomicUsize = AtomicUsize::new(150);
+static TOUCH_DIAG_REMAINING: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_BEGAN_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_ENDED_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 
