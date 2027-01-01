@@ -1944,13 +1944,14 @@ impl Environment {
                 // timers, audio callbacks) precise while retaining the
                 // overhead win in long busy stretches, fall back to the
                 // smaller batch whenever any thread has an imminent wake-up.
+                let scan_deadline = Instant::now() + Duration::from_millis(10);
                 let imminent_wakeup = self.threads.iter().any(|thread| {
                     let deadline = match thread.blocked_by {
                         ThreadBlock::Sleeping(due) => Some(due),
                         ThreadBlock::GuestSleeping(due) => Some(self.guest_clock.host_deadline(due)),
                         _ => None,
                     };
-                    deadline.is_some_and(|due| due < Instant::now() + Duration::from_millis(10))
+                    deadline.is_some_and(|due| due < scan_deadline)
                 });
                 self.remaining_ticks = Some(if imminent_wakeup {
                     100_000
@@ -3966,6 +3967,9 @@ impl Environment {
         loop {
             // Try to find a new thread to execute, starting with the thread
             // following the one currently executing.
+            let now = Instant::now();
+            let guest_now = self.guest_clock.now();
+            let wall_now = SystemTime::now();
             let mut next_awakening: Option<Instant> = None;
             for i in 0..self.threads.len() {
                 let thread_id = (self.current_thread + 1 + i) % self.threads.len();
@@ -3976,7 +3980,7 @@ impl Environment {
                 }
                 match candidate.blocked_by {
                     ThreadBlock::Sleeping(sleeping_until) => {
-                        if sleeping_until <= Instant::now() {
+                        if sleeping_until <= now {
                             log_dbg!("Thread {} finished sleeping.", thread_id);
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
@@ -3988,7 +3992,7 @@ impl Environment {
                         }
                     }
                     ThreadBlock::GuestSleeping(due) => {
-                        if due <= self.guest_clock.now() {
+                        if due <= guest_now {
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
                         }
@@ -4058,7 +4062,7 @@ impl Environment {
                             self.relock_unblocked_mutex_for_thread(thread_id, mutex);
                             return thread_id;
                         } else if let Some(deadline) = deadline {
-                            let time = SystemTime::now()
+                            let time = wall_now
                                 .duration_since(SystemTime::UNIX_EPOCH)
                                 .unwrap();
                             if deadline <= time {
@@ -4105,7 +4109,7 @@ impl Environment {
                                 // Теперь эмулятор не упадет, а честно уснет до
                                 // этого момента.
                                 let remaining = deadline - time;
-                                let awakening = Instant::now() + remaining;
+                                let awakening = now + remaining;
                                 next_awakening = match next_awakening {
                                     None => Some(awakening),
                                     Some(other) => Some(other.min(awakening)),
