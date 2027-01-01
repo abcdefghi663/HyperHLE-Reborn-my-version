@@ -1034,14 +1034,29 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     };
 
-    let (renderbuffer, backend_is_translator, backend_is_native_es1, backend_is_es2) = unsafe {
+    let (
+        renderbuffer,
+        backend_is_translator,
+        backend_is_native_es1,
+        backend_is_es2,
+        rb_w,
+        rb_h,
+    ) = unsafe {
         let mut renderbuffer = 0;
         gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut renderbuffer);
+        let native_es1 = gles.is_native_es1();
+        let (rb_w, rb_h) = if native_es1 && renderbuffer != 0 {
+            get_renderbuffer_size(&mut *gles)
+        } else {
+            (0, 0)
+        };
         (
             renderbuffer as _,
             gles.is_translator(),
-            gles.is_native_es1(),
+            native_es1,
             gles.is_es2(),
+            rb_w,
+            rb_h,
         )
     };
 
@@ -1154,15 +1169,13 @@ pub const CLASSES: ClassExports = objc_classes! {
             // (its glDrawArrays is the fixed-function emulation itself), so
             // it keeps using readback unless explicitly overridden.
             PresentMode::Auto => {
-                // Native ES 1.1 games keep the readback presenter by default.
-                // The GPU-copy path changes guest-visible fixed-function state
-                // in ways 2D engines (cocos2d etc.) notice — sprite
-                // blending/tinting breaks even though the frame is not black,
-                // so the automatic black-frame fallback never triggers. ES 2.0
-                // backends keep the fast GPU path (its save/restore is exact,
-                // and that is where the 3D games live).
+                // custom-1.2.5: Keep readback on low-res (<= 480x320) native ES 1.1
+                // for minimal touch latency (0 queued frames), while automatically
+                // switching high-res (> 480px, e.g. iPhone 4 960x640) to direct GPU
+                // copy so 4x-pixel frames stay smooth without manual options.
+                let is_hires_native_es1 = backend_is_native_es1 && rb_w.max(rb_h) > 480;
                 backend_is_translator
-                    || backend_is_native_es1
+                    || (backend_is_native_es1 && !is_hires_native_es1)
                     || (backend_is_es2 && direct_present_is_broken())
             }
         };
