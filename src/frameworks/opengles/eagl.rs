@@ -3002,7 +3002,35 @@ unsafe fn present_renderbuffer(
     // CPU does not stall waiting for GPU tile resolve every frame (reduces
     // touch latency on low-res and keeps iPhone 4 fast). Opt back in with
     // --present-finish / TOUCHHLE_PRESENT_FINISH=1 if any 2D frame glitches.
-    let finish_before_copy = options.present_finish;
+    // custom-1.2.5 (step 27): Keep glFinish() off on normal frames for low
+    // touch latency, but run a one-shot glFinish() right after a loading stall
+    // (>= 100 ms between presents) so a half-resolved or stale previous frame
+    // doesn't flash when a new scene (e.g. Collection) finishes loading.
+    let stalled_after_load = {
+        use std::cell::Cell;
+        thread_local! {
+            static LAST_PRESENT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+        let now = Instant::now();
+        let gap_ms = LAST_PRESENT_AT.with(|cell| {
+            let prev = cell.replace(Some(now));
+            prev.map(|p| now.duration_since(p).as_millis())
+        });
+        if let Some(ms) = gap_ms {
+            if ms >= 100 {
+                log!(
+                    "[EAGL-STALL] gap={}ms -> one-shot glFinish before present copy",
+                    ms
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    let finish_before_copy = options.present_finish || stalled_after_load;
     if finish_before_copy {
         gles.Finish();
     }
