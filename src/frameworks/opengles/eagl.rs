@@ -2783,7 +2783,6 @@ unsafe fn present_renderbuffer(
             "EAGL presenter: using the fixed-function presenter on the ES 1.1-on-ES 2.0 translator (experimental, forced by --present-mode=direct)"
         );
     }
-    let _t_present_start = Instant::now();
     // Black-frame detector for PresentMode::Auto (see probe_direct_present).
     let probe_active = options.present_mode == PresentMode::Auto
         && gles.is_native_es1()
@@ -3070,7 +3069,6 @@ unsafe fn present_renderbuffer(
     if old_pack_alignment != 1 {
         gles.PixelStorei(gles11::PACK_ALIGNMENT, old_pack_alignment);
     }
-    let _t_after_copy = Instant::now();
     // Black-frame detector, part 1: sample the source while the framebuffer
     // we copied from is still bound.
     let probe_source_max = if probe_active {
@@ -3542,10 +3540,8 @@ unsafe fn present_renderbuffer(
         }
     }
 
-    let _t_before_draw = Instant::now();
     // Draw the quad
     present_frame(gles, viewport, rotation_matrix, virtual_cursor_visible_at);
-    let _t_after_draw = Instant::now();
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -3668,47 +3664,10 @@ unsafe fn present_renderbuffer(
 
     // SDL2's documentation warns 0 should be bound to the draw framebuffer
     // when swapping the window, so this is the perfect moment.
-    let _t_before_swap = Instant::now();
     env.window.as_mut().unwrap().swap_window();
-    let _t_after_swap = Instant::now();
 
     let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
     let gles = gles_boxed.as_mut();
-    let _t_after_mc = Instant::now();
-
-    {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SUM_COPY: AtomicU64 = AtomicU64::new(0);
-        static SUM_SAVE: AtomicU64 = AtomicU64::new(0);
-        static SUM_DRAW: AtomicU64 = AtomicU64::new(0);
-        static SUM_RESTORE: AtomicU64 = AtomicU64::new(0);
-        static SUM_SWAP: AtomicU64 = AtomicU64::new(0);
-        static SUM_MC: AtomicU64 = AtomicU64::new(0);
-        static SUM_TOTAL: AtomicU64 = AtomicU64::new(0);
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-
-        SUM_COPY.fetch_add(_t_after_copy.duration_since(_t_present_start).as_micros() as u64, Ordering::Relaxed);
-        SUM_SAVE.fetch_add(_t_before_draw.duration_since(_t_after_copy).as_micros() as u64, Ordering::Relaxed);
-        SUM_DRAW.fetch_add(_t_after_draw.duration_since(_t_before_draw).as_micros() as u64, Ordering::Relaxed);
-        SUM_RESTORE.fetch_add(_t_before_swap.duration_since(_t_after_draw).as_micros() as u64, Ordering::Relaxed);
-        SUM_SWAP.fetch_add(_t_after_swap.duration_since(_t_before_swap).as_micros() as u64, Ordering::Relaxed);
-        SUM_MC.fetch_add(_t_after_mc.duration_since(_t_after_swap).as_micros() as u64, Ordering::Relaxed);
-        SUM_TOTAL.fetch_add(_t_after_mc.duration_since(_t_present_start).as_micros() as u64, Ordering::Relaxed);
-        let c = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if c % 120 == 0 {
-            let copy = SUM_COPY.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            let save = SUM_SAVE.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            let draw = SUM_DRAW.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            let restore = SUM_RESTORE.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            let swap = SUM_SWAP.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            let mc = SUM_MC.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            let total = SUM_TOTAL.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-            log!(
-                "[EAGL-TIMING] avg 120f: copy={:.2}ms save={:.2}ms draw={:.2}ms restore={:.2}ms swap={:.2}ms make_cur={:.2}ms total={:.2}ms",
-                copy, save, draw, restore, swap, mc, total
-            );
-        }
-    }
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
