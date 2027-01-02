@@ -648,7 +648,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())touchHLESnapStep:(id)timer {
-    let (target, factor) = {
+    let (target, current, factor, has_indicators) = {
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         if host.snap_timer != timer {
             return;
@@ -660,23 +660,27 @@ pub const CLASSES: ClassExports = objc_classes! {
             .unwrap_or(0.016)
             .clamp(0.001, 0.05);
         host.last_snap_time = Some(now);
-        // Frame-rate-independent exponential smoothing (~0.22 at 60Hz).
-        let factor = 1.0 - (-15.5 * dt).exp();
-        (host.snap_target, factor)
+        // Slightly snappier exponential smoothing (~0.31 at 60Hz) to cut
+        // tail frames and delegate scrollViewDidScroll: calls in half.
+        let factor = 1.0 - (-22.0 * dt).exp();
+        let has_ind =
+            host.shows_horizontal_scroll_indicator || host.shows_vertical_scroll_indicator;
+        (host.snap_target, host.content_offset, factor, has_ind)
     };
     let Some(target) = target else {
         cancel_snap(env, this);
         return;
     };
 
-    let current: CGPoint = msg![env; this contentOffset];
     let dx = target.x - current.x;
     let dy = target.y - current.y;
 
-    if dx.abs() < 0.25 && dy.abs() < 0.25 {
+    if dx.abs() < 1.0 && dy.abs() < 1.0 {
         cancel_snap(env, this);
         () = msg![env; this setContentOffset:target];
-        () = msg![env; this flashScrollIndicators];
+        if has_indicators {
+            () = msg![env; this flashScrollIndicators];
+        }
         notify_delegate_end_decelerating(env, this);
     } else {
         let next = CGPoint {
@@ -957,7 +961,10 @@ pub fn finish_touch(env: &mut crate::Environment, this: id) {
         }
     }
 
-    let did_snap = target != offset;
+    let did_snap = (target.x - offset.x).abs() >= 1.0 || (target.y - offset.y).abs() >= 1.0;
+    if !did_snap && target != offset {
+        () = msg![env; this setContentOffset:target];
+    }
 
     if was_dragging || did_snap {
         let delegate: id = msg![env; this delegate];
