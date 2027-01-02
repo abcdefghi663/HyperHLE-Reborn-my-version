@@ -684,6 +684,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         notify_delegate_end_decelerating(env, this);
     } else {
+        crate::window::mark_scroll_active();
         let next = CGPoint {
             x: current.x + dx * factor,
             y: current.y + dy * factor,
@@ -926,6 +927,7 @@ pub fn handle_touch_move(env: &mut crate::Environment, this: id, touches: id, be
         .max(0.0);
 
     if new_offset != current {
+        crate::window::mark_scroll_active();
         cancel_indicator_timer(env, this);
         {
             let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
