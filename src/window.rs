@@ -2628,21 +2628,9 @@ impl Window {
     /// presented.
     
     pub fn swap_window(&mut self) {
-        // 57 FPS 프레임 간격 제한 테스트 코드
-        thread_local! {
-            static LAST_SWAP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-        }
-        const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_640); // ~57 FPS
-        LAST_SWAP.with(|last| {
-            let now = Instant::now();
-            if let Some(prev) = last.get() {
-                let elapsed = now.duration_since(prev);
-                if elapsed < TARGET_FRAME_TIME {
-                    std::thread::sleep(TARGET_FRAME_TIME - elapsed);
-                }
-            }
-            last.set(Some(Instant::now()));
-        });
+        // Removed manual TARGET_FRAME_TIME sleep (matches 1.6.0-v2):
+        // sleeping inside swap_window() caused Android timer overshoot and
+        // stalled both ANGLE and native GLES around 45-46 FPS.
 
         
 
