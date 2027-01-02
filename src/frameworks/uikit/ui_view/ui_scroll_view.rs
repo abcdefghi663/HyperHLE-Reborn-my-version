@@ -658,11 +658,12 @@ pub const CLASSES: ClassExports = objc_classes! {
             .last_snap_time
             .map(|t| now.duration_since(t).as_secs_f32())
             .unwrap_or(0.016)
-            .clamp(0.001, 0.05);
+            .clamp(0.001, 0.025);
         host.last_snap_time = Some(now);
-        // Slightly snappier exponential smoothing (~0.31 at 60Hz) to cut
-        // tail frames and delegate scrollViewDidScroll: calls in half.
-        let factor = 1.0 - (-22.0 * dt).exp();
+        // custom-1.2.5 (step 30): Gentle glide curve (~14.7% at 60Hz, ~19% at
+        // 45Hz) + 25ms dt cap so lifting your finger never jumps/snaps harshly
+        // even after a brief frame hitch.
+        let factor = 1.0 - (-9.5 * dt).exp();
         let has_ind =
             host.shows_horizontal_scroll_indicator || host.shows_vertical_scroll_indicator;
         (host.snap_target, host.content_offset, factor, has_ind)
@@ -675,7 +676,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let dx = target.x - current.x;
     let dy = target.y - current.y;
 
-    if dx.abs() < 1.0 && dy.abs() < 1.0 {
+    if dx.abs() < 0.5 && dy.abs() < 0.5 {
         cancel_snap(env, this);
         () = msg![env; this setContentOffset:target];
         if has_indicators {
@@ -961,7 +962,7 @@ pub fn finish_touch(env: &mut crate::Environment, this: id) {
         }
     }
 
-    let did_snap = (target.x - offset.x).abs() >= 1.0 || (target.y - offset.y).abs() >= 1.0;
+    let did_snap = (target.x - offset.x).abs() >= 0.5 || (target.y - offset.y).abs() >= 0.5;
     if !did_snap && target != offset {
         () = msg![env; this setContentOffset:target];
     }
