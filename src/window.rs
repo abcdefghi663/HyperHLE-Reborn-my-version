@@ -57,6 +57,12 @@ fn angle_backend_unsafe_on_power_vr_bxm_8_256(description: &str) -> bool {
         && description.contains("bxm-8-256")
 }
 
+#[cfg(any(target_os = "android", test))]
+fn angle_backend_disabled_on_adreno_610(description: &str) -> bool {
+    let description = description.to_ascii_lowercase();
+    description.contains("angle") && description.contains("adreno (tm) 610")
+}
+
 #[cfg(test)]
 mod android_angle_fallback_tests {
     use super::angle_backend_unsafe_on_power_vr_bxm_8_256;
@@ -1375,6 +1381,14 @@ impl Window {
         if angle_backend_unsafe_on_power_vr_bxm_8_256(&window.gl_driver_description) {
             return Err(format!(
                 "ANGLE's Vulkan backend is disabled for PowerVR BXM-8-256 after its startup crash: {}",
+                window.gl_driver_description
+            ));
+        }
+
+        #[cfg(target_os = "android")]
+        if angle_backend_disabled_on_adreno_610(&window.gl_driver_description) {
+            return Err(format!(
+                "ANGLE is disabled for Adreno 610 in favor of the native OpenGL ES driver: {}",
                 window.gl_driver_description
             ));
         }
