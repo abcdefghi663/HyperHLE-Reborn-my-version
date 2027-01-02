@@ -2615,20 +2615,27 @@ impl Window {
     
     pub fn swap_window(&mut self) {
         // 57 FPS 프레임 간격 제한 테스트 코드
+        // custom-1.2.5 (step 31): Skip the 13_500 us pacing sleep briefly
+        // while any UIScrollView is actively scrolling/snapping so stage/menu
+        // lists stay smooth (~60 FPS), while gameplay keeps snappy touch feel.
         thread_local! {
             static LAST_SWAP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
         }
-        const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_500); // ~57 FPS
-        LAST_SWAP.with(|last| {
-            let now = Instant::now();
-            if let Some(prev) = last.get() {
-                let elapsed = now.duration_since(prev);
-                if elapsed < TARGET_FRAME_TIME {
-                    std::thread::sleep(TARGET_FRAME_TIME - elapsed);
+        const TARGET_FRAME_TIME: Duration = Duration::from_micros(13_500);
+        if !is_scroll_active_recently() {
+            LAST_SWAP.with(|last| {
+                let now = Instant::now();
+                if let Some(prev) = last.get() {
+                    let elapsed = now.duration_since(prev);
+                    if elapsed < TARGET_FRAME_TIME {
+                        std::thread::sleep(TARGET_FRAME_TIME - elapsed);
+                    }
                 }
-            }
-            last.set(Some(Instant::now()));
-        });
+                last.set(Some(Instant::now()));
+            });
+        } else {
+            LAST_SWAP.with(|last| last.set(Some(Instant::now())));
+        }
 
         
 
@@ -3357,4 +3364,33 @@ mod device_family_tests {
             assert_eq!(DeviceFamily::for_tag(family.tag().unwrap()), Some(*family));
         }
     }
+}
+
+
+// custom-1.2.5 (step 31): Leak-proof scroll-activity timestamp (ms since first
+// call). Calling `mark_scroll_active()` disables the swap_window sleep for
+// 150 ms so any UIScrollView drag/snap runs smoothly without ever getting stuck.
+static SCROLL_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_SCROLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn mark_scroll_active() {
+    let ms = SCROLL_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .saturating_add(1) as u64;
+    LAST_SCROLL_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn is_scroll_active_recently() -> bool {
+    let last = LAST_SCROLL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = SCROLL_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .saturating_add(1) as u64;
+    now.saturating_sub(last) <= 150
 }
