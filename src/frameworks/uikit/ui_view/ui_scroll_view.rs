@@ -663,7 +663,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         // custom-1.2.5 (step 30): Gentle glide curve (~14.7% at 60Hz, ~19% at
         // 45Hz) + 25ms dt cap so lifting your finger never jumps/snaps harshly
         // even after a brief frame hitch.
-        let factor = 1.0 - (-15.5 * dt).exp();
+        let factor = 1.0 - (-18.5 * dt).exp();
         let has_ind =
             host.shows_horizontal_scroll_indicator || host.shows_vertical_scroll_indicator;
         (host.snap_target, host.content_offset, factor, has_ind)
@@ -676,7 +676,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let dx = target.x - current.x;
     let dy = target.y - current.y;
 
-    if dx.abs() < 0.25 && dy.abs() < 0.25 {
+    if dx.abs() < 0.5 && dy.abs() < 0.5 {
         cancel_snap(env, this);
         () = msg![env; this setContentOffset:target];
         if has_indicators {
@@ -964,7 +964,7 @@ pub fn finish_touch(env: &mut crate::Environment, this: id) {
         }
     }
 
-    let did_snap = (target.x - offset.x).abs() >= 0.25 || (target.y - offset.y).abs() >= 0.25;
+    let did_snap = (target.x - offset.x).abs() >= 0.5 || (target.y - offset.y).abs() >= 0.5;
     if !did_snap && target != offset {
         () = msg![env; this setContentOffset:target];
     }
