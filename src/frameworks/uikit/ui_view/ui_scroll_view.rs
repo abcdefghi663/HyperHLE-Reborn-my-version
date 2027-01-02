@@ -609,7 +609,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let sel = env
             .objc
             .register_host_selector("touchHLEFadeIndicatorsStep:".to_string(), &mut env.mem);
-        let fade_timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.008
+        let fade_timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.01667
             target:this selector:sel userInfo:nil repeats:true];
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         host.indicator_fade_timer = fade_timer;
@@ -983,7 +983,7 @@ pub fn finish_touch(env: &mut crate::Environment, this: id) {
         let sel: SEL = env
             .objc
             .register_host_selector("touchHLESnapStep:".to_string(), &mut env.mem);
-        let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.008
+        let timer: id = msg_class![env; NSTimer scheduledTimerWithTimeInterval:0.01667
             target:this selector:sel userInfo:nil repeats:true];
         let host = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
         host.snap_timer = timer;
