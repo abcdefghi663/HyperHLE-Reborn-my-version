@@ -75,19 +75,6 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         return None;
     }
 
-    if !force {
-        if let Some(next) = env
-            .framework_state
-            .core_animation
-            .composition
-            .recomposite_next
-        {
-            if next > Instant::now() {
-                return Some(next);
-            }
-        }
-    }
-
     let mut animation_state = animation::State::default();
     let window_count = env.framework_state.uikit.ui_view.ui_window.windows.len();
     let mut has_visible_window = false;
@@ -131,12 +118,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             // layer) in between every GPU-presented game frame, which shows
             // up as constant black flicker.
             log_dbg!("Using CAEAGLLayer fast path, skipping composition");
-            let next = Instant::now() + Duration::from_secs_f64(1.0 / 60.0);
-            env.framework_state
-                .core_animation
-                .composition
-                .recomposite_next = Some(next);
-            return Some(next);
+            return None;
         }
     }
 
