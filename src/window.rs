@@ -2622,7 +2622,8 @@ impl Window {
             static LAST_SWAP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
         }
         const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_640); // ~60 FPS snappy touch
-        if !is_scroll_active_recently() {
+        let scrolling = is_scroll_active_recently();
+        if !scrolling {
             LAST_SWAP.with(|last| {
                 let now = Instant::now();
                 if let Some(prev) = last.get() {
@@ -2637,19 +2638,22 @@ impl Window {
             LAST_SWAP.with(|last| last.set(Some(Instant::now())));
         }
 
-        
-
-        if let Some(gl_ins) = self.internal_gl_ins.as_mut() {
-          let mut gl_ctx = unsafe {
-              gl_ins.make_current_unchecked_for_window(
-                  &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.0).unwrap(),
-                  &mut |s| self.video_ctx.gl_get_proc_address(s) as *const _,
-              )
-          };
-          unsafe {
-              gl_ctx.Flush();
-          }
-}
+        // custom-1.2.5 (step 33): While actively scrolling, also skip the
+        // extra make_current + gl_ctx.Flush() round-trip for smoother flicks;
+        // gameplay keeps the full 16_640 us + Flush() snappy touch path.
+        if !scrolling {
+            if let Some(gl_ins) = self.internal_gl_ins.as_mut() {
+              let mut gl_ctx = unsafe {
+                  gl_ins.make_current_unchecked_for_window(
+                      &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.0).unwrap(),
+                      &mut |s| self.video_ctx.gl_get_proc_address(s) as *const _,
+                  )
+              };
+              unsafe {
+                  gl_ctx.Flush();
+              }
+            }
+        }
         self.window.gl_swap_window();
         self.perf_hints.frame_presented();
         
@@ -3392,5 +3396,5 @@ fn is_scroll_active_recently() -> bool {
         .elapsed()
         .as_millis()
         .saturating_add(1) as u64;
-    now.saturating_sub(last) <= 150
+    now.saturating_sub(last) <= 400
 }
