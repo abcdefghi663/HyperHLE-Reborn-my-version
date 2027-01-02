@@ -2621,7 +2621,7 @@ impl Window {
         thread_local! {
             static LAST_SWAP: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
         }
-        const TARGET_FRAME_TIME: Duration = Duration::from_micros(13_500);
+        const TARGET_FRAME_TIME: Duration = Duration::from_micros(16_640); // ~60 FPS snappy touch
         if !is_scroll_active_recently() {
             LAST_SWAP.with(|last| {
                 let now = Instant::now();
